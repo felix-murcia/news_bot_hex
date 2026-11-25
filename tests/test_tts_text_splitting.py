@@ -86,3 +86,18 @@ class TestTextSplitting:
         assert len(result) > 0
         for fragment in result:
             assert len(fragment) <= COQUI_TTS_CHAR_LIMIT
+
+
+def test_no_fragment_exceeds_limit_without_punctuation():
+    """Regresión: texto sin puntuación no debe producir fragmentos > límite (Coqui 413)."""
+    text = "palabra " * 800
+    result = split_text_by_sentences(text)
+    assert all(len(f) <= COQUI_TTS_CHAR_LIMIT for f in result)
+    assert " ".join(result).split() == text.split()
+
+
+def test_long_sentence_with_commas_respects_limit():
+    text = ("Una oracion larga sin pausas que sigue y sigue " * 60).strip() + "."
+    result = split_text_by_sentences(text)
+    assert all(len(f) <= COQUI_TTS_CHAR_LIMIT for f in result)
+    assert " ".join(result).split() == text.split()

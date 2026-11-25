@@ -365,8 +365,9 @@ class PipelineRunner:
                 logger.info(f"[PIPELINE-JOB] {ctx.job_id} Iniciando GENERATE_POSTS (llamadas a LLM)...")
                 all_posts: List[Dict] = []
 
-                def _run_posts():
-                    limit = len(ctx.candidates) if ctx.candidates else 1
+                def _posts_for(url: str) -> None:
+                    """Genera el post de UNA candidata. Solo la ganadora se procesa;
+                    las demás se generan bajo demanda si el bucle llega a ellas."""
                     posts = run_content(
                         use_gemini=True,
                         mode="news",
@@ -376,12 +377,17 @@ class PipelineRunner:
                         social_truncator=self._social_truncator,
                         post_editor=self._post_editor,
                         cache_loader=self._cache_loader,
-                        limit=limit,
+                        limit=1,
+                        url=url,
                     )
                     if isinstance(posts, list):
                         all_posts.extend(posts)
                     elif posts:
                         all_posts.append(posts)
+
+                def _run_posts():
+                    if ctx.candidates:
+                        _posts_for(ctx.candidates[0].get("url") or "")
                     return None
 
                 success, error = _execute_step(
@@ -474,15 +480,30 @@ class PipelineRunner:
                         )
                         continue
 
-                    # Post asociado a esta candidata (generado en el paso 4).
-                    ctx.post = next(
-                        (
-                            p
-                            for p in (ctx.posts or [])
-                            if (p.get("url") or "") == candidate_url
-                        ),
-                        None,
-                    )
+                    # Post de esta candidata: el de la #1 viene del paso 4; los
+                    # fallbacks se generan aquí, solo si el bucle llega a ellos.
+                    def _find_post() -> Optional[dict]:
+                        return next(
+                            (
+                                p
+                                for p in all_posts
+                                if (p.get("url") or "") == candidate_url
+                            ),
+                            None,
+                        )
+
+                    ctx.post = _find_post()
+                    if not ctx.post:
+                        try:
+                            _posts_for(candidate_url)
+                        except FatalAuthError as e:
+                            raise RuntimeError(f"Error de autenticación fatal: {e}")
+                        except Exception as e:
+                            logger.error(
+                                f"[PIPELINE-JOB] {ctx.job_id} Error generando post para {candidate_url}: {e}"
+                            )
+                        ctx.post = _find_post()
+                        ctx.posts = all_posts
                     if not ctx.post:
                         # Liberar reserva si no hay post
                         self._published_urls_repo.release_reservation(candidate_url, worker_id)

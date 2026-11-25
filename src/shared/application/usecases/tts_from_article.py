@@ -21,6 +21,28 @@ COQUI_TTS_CHAR_LIMIT = 239
 _ffmpeg_session = requests.Session()
 
 
+def _split_by_words(text: str, char_limit: int) -> List[str]:
+    """Parte un texto sin pausas naturales en trozos <= char_limit, por palabras."""
+    chunks: List[str] = []
+    current = ""
+    for word in text.split():
+        while len(word) > char_limit:  # palabra más larga que el límite
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(word[:char_limit])
+            word = word[char_limit:]
+        candidate = f"{current} {word}" if current else word
+        if len(candidate) <= char_limit:
+            current = candidate
+        else:
+            chunks.append(current)
+            current = word
+    if current:
+        chunks.append(current)
+    return chunks
+
+
 def split_text_by_sentences(text: str, char_limit: int = COQUI_TTS_CHAR_LIMIT) -> List[str]:
     """Divide el texto en fragmentos respetando el límite de caracteres y oraciones."""
     if len(text) <= char_limit:
@@ -39,6 +61,13 @@ def split_text_by_sentences(text: str, char_limit: int = COQUI_TTS_CHAR_LIMIT) -
 
             parts = re.split(r'(?<=[,:])\s+', sentence)
             for part in parts:
+                if len(part) > char_limit:
+                    # Sin comas ni pausas: partir por palabras para no exceder el límite.
+                    if current_fragment:
+                        fragments.append(current_fragment)
+                        current_fragment = ""
+                    fragments.extend(_split_by_words(part, char_limit))
+                    continue
                 if len(current_fragment) + len(part) + 1 <= char_limit:
                     if current_fragment:
                         current_fragment += " " + part

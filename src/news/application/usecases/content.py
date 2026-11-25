@@ -163,7 +163,7 @@ class ContentUseCase:
         except Exception:
             return None
 
-    def execute(self, limit: int = 1) -> List[Dict]:
+    def execute(self, limit: int = 1, url: Optional[str] = None) -> List[Dict]:
         logger.info(
             f"[CONTENT] Ejecutando para {self.network} (provider: {self.model_provider})"
         )
@@ -172,6 +172,10 @@ class ContentUseCase:
         if not news_list:
             logger.warning("[CONTENT] No hay noticias verificadas")
             return []
+
+        if url is not None:
+            # Generar solo el post de una candidata concreta (fallbacks bajo demanda).
+            news_list = [n for n in news_list if n.get("url") == url]
 
         posts = []
         for news_item in news_list[:limit]:
@@ -258,8 +262,9 @@ def run_content(
     social_truncator: Callable[..., str],
     post_editor: Callable[..., str],
     cache_loader: Callable[..., tuple[Optional[str], str]],
+    url: Optional[str] = None,
 ) -> List[Dict]:
-    """Función principal para generar tweets."""
+    """Función principal para generar tweets. Con `url`, solo esa noticia."""
     # Pasa model_provider tal cual (puede ser None); el factory resuelve el default
     provider_for_log = model_provider or "auto"
     logger.info(f"[CONTENT] Ejecutando (provider: {provider_for_log}, red: {network}, límite: {limit})")
@@ -275,7 +280,7 @@ def run_content(
         model_provider=model_provider,
         mode=mode,
     )
-    return use_case.execute(limit=limit)
+    return use_case.execute(limit=limit, url=url)
 
 
 def main():
