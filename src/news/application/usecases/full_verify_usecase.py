@@ -32,12 +32,17 @@ from src.news.domain.services.scoring import (
     resumir_noticia,
     sort_verified_news,
 )
+from src.news.domain.services.compute_editorial_score import compute_editorial_score
 
 logger = logging.getLogger(__name__)
 
 # Número de candidatas (mejor puntuadas) que se conservan para el fallback.
 # Si la #1 falla (fecha vieja, artículo vacío, WP falla), se intenta con la #2, etc.
 CANDIDATE_LIMIT = 5
+
+# Decisiones editoriales que permiten ser candidata. Cualquier otro valor
+# (descartar, None, vacío, desconocido) queda excluido (fail-closed).
+ADMISSIBLE_EDITORIAL_DECISIONS = ("admitir", "fallback")
 
 
 class FullVerifyNewsUseCase:
@@ -79,7 +84,6 @@ class FullVerifyNewsUseCase:
         scoring_rules = config.get("scoring_rules", {})
         source_prioritarias = set(config.get("source_prioritarias", set()))
         weights = config.get("weights", {})
-        limits = config.get("limits", {})
 
         trending_keywords = self._keywords_repo.get_trending_keywords()
         breaking_keywords = self._keywords_repo.get_breaking_keywords()
@@ -133,6 +137,20 @@ class FullVerifyNewsUseCase:
             ):
                 continue
 
+            # Evaluación editorial en modo observación (no afecta selección ni publicación)
+            editorial_score = None
+            editorial_category = None
+            editorial_decision = None
+            justification = ""
+            try:
+                editorial_result = compute_editorial_score(title, desc, tema)
+                editorial_score = editorial_result.get("editorial_score")
+                editorial_category = editorial_result.get("editorial_category")
+                editorial_decision = editorial_result.get("editorial_decision")
+                justification = editorial_result.get("justification", "")
+            except Exception as e:
+                logger.warning(f"[FULL_VERIFY] Error evaluación editorial para '{title[:50]}': {e}")
+
             verified_article = VerifiedArticle(
                 title=title,
                 desc=desc,
@@ -148,6 +166,10 @@ class FullVerifyNewsUseCase:
                 model_prediction="real" if is_real else "fake",
                 confidence=confidence,
                 verification={"verified": bool(is_real)},
+                editorial_score=editorial_score,
+                editorial_category=editorial_category,
+                editorial_decision=editorial_decision,
+                justification=justification,
             )
             verified.append(verified_article)
 
@@ -172,29 +194,28 @@ class FullVerifyNewsUseCase:
         # Marcar TODOS los artículos procesados como verified (no repetirlos mañana)
         self.generated_articles_repo.mark_verified(processed_urls)
 
-        top = diversified_sorted[0] if diversified_sorted else None
+        # Política editorial en la SELECCIÓN: las candidatas admisibles ocupan las
+        # plazas del top N, así una racha de contenido promocional no deja sin
+        # candidatas válidas a la pipeline. Si no hay ninguna admisible se conserva
+        # el orden original: PipelineRunner la excluye (fail-closed) y aborta.
+        admissible = [
+            v for v in diversified_sorted
+            if v.get("editorial_decision") in ADMISSIBLE_EDITORIAL_DECISIONS
+        ]
+        pool = admissible or diversified_sorted
+        top = pool[0] if pool else None
         if not top:
             self._verified_repo.delete_all_news()
             logger.warning(f"[FULL_VERIFY] Ninguna noticia pasó el filtro")
             return {"status": "warning", "message": "Ninguna noticia pasó el filtro."}
 
-        url = top.get("url")
-        if url:
-            # La noticia pasó el filtro de verificación → marcar como publicada
-            published_urls = self._published_urls_repo.get_urls(
-                limits.get("ttl_days", 30), limits.get("max_urls", 1000)
-            )
-            published_urls.add(url)
-            self._published_urls_repo.save_urls(
-                published_urls,
-                limits.get("ttl_days", 30),
-                limits.get("max_urls", 1000),
-            )
+        # NO registrar candidatas en published_urls aquí: son solo candidatas, no
+        # publicadas. Si se registraran, PipelineRunner las descartaría todas como
+        # "ya publicadas" y la URL solo se escribe tras publicación confirmada en
+        # WordPress (PipelineRunner → mark_as_published).
+        candidates = pool[:CANDIDATE_LIMIT]
 
-        tema = top.get("tema", "")
-        if url and tema:
-            self._published_urls_repo.save_url_with_topic(url, tema)
-
+        # Freeze terms solo para el top candidate (comportamiento original)
         title = top.get("title", "")
         if self._frozen_terms_repo and title:
             terms = self._frozen_terms_extractor(title)
@@ -203,12 +224,11 @@ class FullVerifyNewsUseCase:
 
         self._verified_repo.delete_all_news()
         # Guardar las top N candidatas (no solo la #1) para permitir fallback.
-        candidates = diversified_sorted[:CANDIDATE_LIMIT]
         self._verified_repo.insert_news(
             [VerifiedArticle.from_dict(v) for v in candidates]
         )
 
-        logger.info(f"[FULL_VERIFY] Completado en {(time.time()-t0)*1000:.0f}ms → top: {top.get('title','')[:60]} ({len(candidates)} candidatas)")
+        logger.info(f"[FULL_VERIFY] Completado en {(time.time()-t0)*1000:.0f}ms → top: {top.get('title','')[:60]} ({len(candidates)} candidatas registradas en published_urls)")
 
         return {
             "status": "success",

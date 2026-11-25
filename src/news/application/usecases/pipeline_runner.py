@@ -8,11 +8,14 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Callable, Dict, List, Optional
+from urllib.parse import urlparse, urlunparse, parse_qsl, urlencode
 
 from src.news.domain.ports import ContentExtractor
 from src.shared.domain.ports.video_generator_port import VideoGeneratorPort
 from src.shared.domain.services.ai_providers import AiProviders
 from src.shared.utils.retry import FatalAuthError
+# WordPressPublisher for reconciliation (FASE 4) - imported at top level per architecture rules
+from src.shared.adapters.wordpress_publisher import WordPressPublisher
 
 import logging
 from src.news.application.usecases.pipeline_log_handler import (
@@ -175,6 +178,7 @@ class PipelineRunner:
         generated_articles_repo,
         generated_posts_repo,
         verified_news_repo,
+        published_urls_repo,
         rss_fetch_runner: Callable[[], dict],
         prepare_articles_runner: Callable[[], dict],
         full_verify_runner: Callable[[], dict],
@@ -197,6 +201,7 @@ class PipelineRunner:
         self._generated_articles_repo = generated_articles_repo
         self._generated_posts_repo = generated_posts_repo
         self._verified_news_repo = verified_news_repo
+        self._published_urls_repo = published_urls_repo
         self._rss_fetch_runner = rss_fetch_runner
         self._prepare_articles_runner = prepare_articles_runner
         self._full_verify_runner = full_verify_runner
@@ -312,30 +317,45 @@ class PipelineRunner:
                 ctx.candidates = fresh_candidates
 
                 # --- Filtro editorial (FASE 2B) ---
-                # Excluir candidatas con editorial_decision == "descartar".
-                # Mantener admitir, fallback, None y campos ausentes (compatibilidad histórica).
-                # No reordenar: conservar el orden convencional de FullVerify.
+                # Fail-closed: solo se admiten decisiones editoriales EXPLÍCITAS y VÁLIDAS.
+                # Valores válidos: "admitir", "fallback".
+                # Valores que EXCLUYEN: "descartar", None, campo ausente, "", desconocidos.
                 editorial_filtered: List[Dict] = []
                 for candidate in ctx.candidates:
                     decision = candidate.get("editorial_decision")
                     candidate_url = candidate.get("url", "unknown")
 
-                    if decision == "descartar":
-                        logger.info(
-                            f"[PIPELINE-JOB] {ctx.job_id} Candidata excluida (editorial descartar): {candidate_url}"
-                        )
+                    # Validar que la decisión sea explícita y válida
+                    if decision not in ("admitir", "fallback"):
+                        # Log específico según el caso
+                        if decision == "descartar":
+                            logger.info(
+                                f"[PIPELINE-JOB] {ctx.job_id} Candidata excluida (editorial descartar): {candidate_url}"
+                            )
+                        elif decision is None:
+                            logger.info(
+                                f"[PIPELINE-JOB] {ctx.job_id} Candidata excluida (editorial_decision ausente o None): {candidate_url}"
+                            )
+                        elif decision == "":
+                            logger.info(
+                                f"[PIPELINE-JOB] {ctx.job_id} Candidata excluida (editorial_decision vacío): {candidate_url}"
+                            )
+                        else:
+                            logger.warning(
+                                f"[PIPELINE-JOB] {ctx.job_id} Candidata excluida (editorial_decision inválido '{decision}'): {candidate_url}"
+                            )
                         continue
-
-                    if decision not in ("admitir", "fallback", None):
-                        logger.warning(
-                            f"[PIPELINE-JOB] {ctx.job_id} editorial_decision desconocido '{decision}' "
-                            f"para {candidate_url}; admitiendo mediante fallback convencional"
-                        )
 
                     editorial_filtered.append(candidate)
 
                 # Si todas las candidatas fueron descartadas, editorial_filtered quedará vacío.
-                # El bucle de selección manejará esto como ausencia de ganador (comportamiento existente).
+                # No continuar con el pipeline: sin candidatas admisibles no hay nada que publicar.
+                if not editorial_filtered:
+                    logger.warning(
+                        f"[PIPELINE-JOB] {ctx.job_id} Todas las candidatas fueron descartadas por filtro editorial. Abortando."
+                    )
+                    raise RuntimeError("Todas las candidatas fueron descartadas por política editorial")
+
                 ctx.candidates = editorial_filtered
                 logger.info(
                     f"[PIPELINE-JOB] {ctx.job_id} Candidatas tras filtro editorial: {len(ctx.candidates)}"
@@ -392,15 +412,65 @@ class PipelineRunner:
                 # del enriquecimiento multimedia en un único punto (step 10 posterior).
                 # El bucle solo selecciona la primera candidata cuya artículo se genere.
                 winner_found = False
+                
+                # Cargar URLs ya publicadas para deduplicación
+                limits = getattr(self, '_scoring_limits', None)
+                if limits is None:
+                    # Obtener límites de configuración si están disponibles
+                    limits = {"ttl_days": 30, "max_urls": 1000}
+                published_urls = self._published_urls_repo.get_urls(
+                    limits.get("ttl_days", 30), limits.get("max_urls", 1000)
+                )
+                
+                # Worker ID único para esta ejecución del pipeline
+                worker_id = f"pipeline-{ctx.job_id[:8]}"
+                
                 for candidate in (ctx.candidates or []):
                     candidate_url = candidate.get("url") or ""
                     if not candidate_url:
+                        continue
+
+                    # Deduplicación: excluir candidatas ya publicadas
+                    TRACKING_QUERY_PARAMS = frozenset({
+                        "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
+                        "traffic_source", "fbclid", "gclid", "msclkid", "ref", "source",
+                        "share", "cid", "variant", "segment", "mc_cid", "mc_eid",
+                    })
+                    def normalize_url(url: str) -> str:
+                        try:
+                            parsed = urlparse(url)
+                            scheme = parsed.scheme.lower()
+                            netloc = parsed.netloc.lower()
+                            path = parsed.path.rstrip("/").lower() or "/"
+                            query_params = parse_qsl(parsed.query, keep_blank_values=True)
+                            filtered_params = [(k, v) for k, v in query_params if k.lower() not in TRACKING_QUERY_PARAMS]
+                            query = urlencode(filtered_params)
+                            normalized = urlunparse((scheme, netloc, path, parsed.params, query, ""))
+                            return normalized
+                        except Exception:
+                            return url.strip().rstrip("/").lower()
+                    
+                    # Comparar en forma normalizada en ambos lados: lo guardado en
+                    # published_urls es la URL original (con UTM, barra final, etc.).
+                    normalized_candidate_url = normalize_url(candidate_url)
+                    normalized_published = {normalize_url(u) for u in published_urls}
+                    if normalized_candidate_url in normalized_published:
+                        logger.info(
+                            f"[PIPELINE-JOB] {ctx.job_id} Candidata omitida (ya publicada): {candidate_url}"
+                        )
                         continue
 
                     # Freshness: omitir candidatas con fecha > 24h.
                     if not _candidate_is_fresh(candidate):
                         logger.info(
                             f"[PIPELINE-JOB] {ctx.job_id} Candidata omitida (fecha no reciente): {candidate_url}"
+                        )
+                        continue
+
+                    # RESERVA ATÓMICA: Intentar adquirir reserva para esta candidata
+                    if not self._published_urls_repo.acquire_reservation(candidate_url, worker_id, ttl_hours=24):
+                        logger.info(
+                            f"[PIPELINE-JOB] {ctx.job_id} Candidata omitida (reserva activa por otro worker): {candidate_url}"
                         )
                         continue
 
@@ -414,6 +484,8 @@ class PipelineRunner:
                         None,
                     )
                     if not ctx.post:
+                        # Liberar reserva si no hay post
+                        self._published_urls_repo.release_reservation(candidate_url, worker_id)
                         continue
 
                     # Generar artículo para esta candidata.
@@ -443,8 +515,12 @@ class PipelineRunner:
                             f"[PIPELINE-JOB] {ctx.job_id} Error generando artículo para {candidate_url}: {e}"
                         )
                         ctx.article = None
+                        # Liberar reserva en caso de error
+                        self._published_urls_repo.release_reservation(candidate_url, worker_id)
                         continue
                     if not ctx.article:
+                        # Liberar reserva si no se generó artículo
+                        self._published_urls_repo.release_reservation(candidate_url, worker_id)
                         continue
 
                     # Candidata seleccionada como ganador (primera que genera artículo).
@@ -693,9 +769,99 @@ class PipelineRunner:
                         wp_url = result.get("url") or ""
                         if wp_url:
                             ctx.wp_url = wp_url
+                            # Persistir wp_url en el artículo en MongoDB
+                            article_from_mongo = self._generated_articles_repo.get_by_original_url(
+                                ctx.article.get("original_url", "")
+                            )
+                            if article_from_mongo and article_from_mongo.get("_id"):
+                                self._generated_articles_repo.update_wp_url(
+                                    str(article_from_mongo["_id"]), wp_url
+                                )
+                                logger.info(
+                                    f"[PIPELINE-JOB] {ctx.job_id} wp_url persistido en artículo: {wp_url}"
+                                )
+                            # También actualizar ctx.article y ctx.post en memoria
+                            ctx.article["wp_url"] = wp_url
+                            ctx.post["wp_url"] = wp_url
                             logger.info(
                                 f"[PIPELINE-JOB] {ctx.job_id} URL WordPress capturada (paso 10): {wp_url}"
                             )
+                            # COMPLETAR RESERVA con wp_url
+                            try:
+                                self._published_urls_repo.complete_reservation(
+                                    ctx.article.get("original_url", ""), worker_id, wp_url
+                                )
+                                logger.info(
+                                    f"[PIPELINE-JOB] {ctx.job_id} Reserva completada con wp_url: {wp_url}"
+                                )
+                                # Marcar URL como publicada de forma permanente
+                                self._published_urls_repo.mark_as_published(
+                                    ctx.article.get("original_url", ""), wp_url
+                                )
+                            except Exception as e:
+                                logger.warning(
+                                    f"[PIPELINE-JOB] {ctx.job_id} Error completando reserva: {e}"
+                                )
+                        elif result.get("status") == "error":
+                            # MANEJO DE TIMEOUT/ERROR: Intentar reconciliación
+                            error_msg = result.get("message", "Error desconocido en WordPress")
+                            is_timeout = "timeout" in error_msg.lower() or "timed out" in error_msg.lower() or "connection" in error_msg.lower()
+                            
+                            if is_timeout:
+                                logger.warning(
+                                    f"[PIPELINE-JOB] {ctx.job_id} Timeout en WordPress, intentando reconciliación..."
+                                )
+                                # Intentar reconciliar con WordPressPublisher
+                                ambiguous = False
+                                try:
+                                    wp_publisher = WordPressPublisher()
+                                    reconcile_result = wp_publisher.reconcile_post(ctx.article)
+                                    if reconcile_result and reconcile_result.get("found"):
+                                        recovered_wp_url = reconcile_result.get("wp_url")
+                                        if recovered_wp_url:
+                                            ctx.wp_url = recovered_wp_url
+                                            ctx.article["wp_url"] = recovered_wp_url
+                                            ctx.post["wp_url"] = recovered_wp_url
+                                            logger.info(
+                                                f"[PIPELINE-JOB] {ctx.job_id} Reconciliación exitosa tras timeout: wp_url={recovered_wp_url}"
+                                            )
+                                            # Persistir wp_url recuperado
+                                            if article_from_mongo and article_from_mongo.get("_id"):
+                                                self._generated_articles_repo.update_wp_url(
+                                                    str(article_from_mongo["_id"]), recovered_wp_url
+                                                )
+                                            # Completar reserva con wp_url recuperado
+                                            self._published_urls_repo.complete_reservation(
+                                                ctx.article.get("original_url", ""), worker_id, recovered_wp_url
+                                            )
+                                            # Marcar URL como publicada de forma permanente tras reconciliación
+                                            self._published_urls_repo.mark_as_published(
+                                                ctx.article.get("original_url", ""), recovered_wp_url
+                                            )
+                                            # Retornar éxito simulado para continuar
+                                            return {"status": "success", "url": recovered_wp_url, "reconciled": True}
+                                    elif reconcile_result and reconcile_result.get("ambiguous"):
+                                        ambiguous = True
+                                        logger.error(
+                                            f"[PIPELINE-JOB] {ctx.job_id} Reconciliación AMBIGUA: múltiples posts "
+                                            f"coinciden. Reserva conservada, NO se republica."
+                                        )
+                                except Exception as e:
+                                    logger.error(f"[PIPELINE-JOB] {ctx.job_id} Error en reconciliación: {e}")
+
+                                if ambiguous:
+                                    # Fail-safe: NO liberar reserva, NO republicar.
+                                    raise RuntimeError(
+                                        "Reconciliación ambigua en WordPress: múltiples posts coinciden; "
+                                        "no se libera la reserva ni se republica. Requiere intervención manual."
+                                    )
+
+                            # Si no se pudo reconciliar, liberar reserva y propagar error
+                            if ctx.article and ctx.article.get("original_url"):
+                                self._published_urls_repo.release_reservation(
+                                    ctx.article["original_url"], worker_id
+                                )
+                            raise RuntimeError(f"Fallo crítico en WordPress: {error_msg}")
                     return result
 
                 success, error = _execute_step(
@@ -706,6 +872,11 @@ class PipelineRunner:
                     step_results,
                 )
                 if not success:
+                    # Liberar reserva si falla WordPress
+                    if ctx.article and ctx.article.get("original_url"):
+                        self._published_urls_repo.release_reservation(
+                            ctx.article["original_url"], worker_id
+                        )
                     raise RuntimeError(f"Fallo crítico en WordPress: {error}")
 
                 # Step 11: Social Networks (CRITICAL) - single-item para la noticia ganadora
