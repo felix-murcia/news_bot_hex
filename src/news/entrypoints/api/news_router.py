@@ -27,6 +27,7 @@ from src.news.entrypoints.api.dependencies import (
     get_process_url_job_coordinator,
     get_process_url_job_repository,
     get_generated_articles_repo,
+    get_published_urls_repo,
     get_metrics_repository,
 )
 from src.news.entrypoints.api.error_handler import http_error, get_error_message
@@ -364,6 +365,7 @@ def news_full_pipeline(
     generated_articles_repo=Depends(get_generated_articles_repo),
     generated_posts_repo=Depends(get_generated_posts_repo),
     verified_news_repo=Depends(get_verified_news_repo),
+    published_urls_repo=Depends(get_published_urls_repo),
     metrics_repo=Depends(get_metrics_repository),
 ):
     """Start the complete news pipeline asynchronously (returns job_id for polling)."""
@@ -422,6 +424,7 @@ def news_full_pipeline(
             generated_articles_repo,
             generated_posts_repo,
             verified_news_repo,
+            published_urls_repo,
             main_rss,
             main_prepare_articles,
             main_full_verify,

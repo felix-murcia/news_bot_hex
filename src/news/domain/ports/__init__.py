@@ -159,6 +159,11 @@ class GeneratedPostsRepository(ABC):
         """Actualiza campos de un post existente identificado por su URL."""
         pass
 
+    @abstractmethod
+    def upsert_posts(self, posts: List[dict]) -> bool:
+        """Upsert de posts preservando wp_url existente."""
+        pass
+
 
 class GeneratedArticlesRepository(ABC):
     """Puerto para gestionar artículos generados."""
@@ -196,6 +201,16 @@ class GeneratedArticlesRepository(ABC):
 
     @abstractmethod
     def update_generated_video_path(self, article_id: str, path: str) -> bool:
+        pass
+
+    @abstractmethod
+    def update_wp_url(self, article_id: str, wp_url: str) -> bool:
+        """Actualiza la URL de WordPress de un artículo ya publicado."""
+        pass
+
+    @abstractmethod
+    def upsert_articles(self, articles: List[dict]) -> bool:
+        """Upsert de artículos preservando status y wp_url existentes."""
         pass
 
 

@@ -111,14 +111,48 @@ class SoftVerifyUseCase:
 
         return self._process_selected(selected_news, published_urls)
 
+    def _is_editorially_valid(self, candidate: Dict) -> bool:
+        """Check if candidate passes editorial fail-closed filter.
+        
+        Returns True only if editorial_decision is explicitly "admitir" or "fallback".
+        Returns False for: "descartar", None, absent, empty string, or unknown values.
+        """
+        decision = candidate.get("editorial_decision")
+        candidate_url = candidate.get("url", "unknown")
+
+        if decision not in ("admitir", "fallback"):
+            if decision == "descartar":
+                logger.info(f"[SOFT] Candidata excluida (editorial descartar): {candidate_url}")
+            elif decision is None:
+                logger.info(f"[SOFT] Candidata excluida (editorial_decision ausente o None): {candidate_url}")
+            elif decision == "":
+                logger.info(f"[SOFT] Candidata excluida (editorial_decision vacío): {candidate_url}")
+            else:
+                logger.warning(f"[SOFT] Candidata excluida (editorial_decision inválido '{decision}'): {candidate_url}")
+            return False
+
+        return True
+
+    def _filter_editorially_valid(self, news_list: List[Dict]) -> List[Dict]:
+        """Filter list to only editorially valid candidates."""
+        return [n for n in news_list if self._is_editorially_valid(n)]
+
     def _select_news(self, unpublished_news: List[Dict]) -> Dict | None:
         """Select the best news article through two iteration passes."""
+        # Apply editorial filter FIRST - fail-closed
+        editorially_valid = self._filter_editorially_valid(unpublished_news)
+        logger.info(f"[SOFT] Candidatas tras filtro editorial: {len(editorially_valid)}/{len(unpublished_news)}")
+        
+        if not editorially_valid:
+            logger.warning("[SOFT] Todas las candidatas fueron descartadas por filtro editorial")
+            return None
+
         selected_news = None
 
         # Iteration 1: strict criteria
         logger.info("[SOFT] ===== ITERACIÓN 1: CRITERIO ESTRICTO =====")
         candidates_iter1 = sorted(
-            unpublished_news,
+            editorially_valid,
             key=lambda x: (int(x.get("score", 0)), _parse_iso_date(x.get("publishedAt") or "")),
             reverse=True,
         )
@@ -134,7 +168,7 @@ class SoftVerifyUseCase:
         # Iteration 2: relaxed criteria
         logger.info("[SOFT] ===== ITERACIÓN 2: CRITERIO RELAJADO =====")
         candidates_iter2 = sorted(
-            unpublished_news,
+            editorially_valid,
             key=lambda x: (_parse_iso_date(x.get("publishedAt") or ""), int(x.get("score", 0))),
             reverse=True,
         )

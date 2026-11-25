@@ -10,7 +10,10 @@ Arquitectura Hexagonal: DIP (Dependency Inversion Principle)
 
 from fastapi import Depends
 from config.logging_config import get_logger
-from src.news.domain.ports import VerifiedNewsRepository
+from src.news.domain.ports import (
+    PublishedUrlsRepository,
+    VerifiedNewsRepository,
+)
 
 logger = get_logger("news_bot.api.dependencies")
 
@@ -401,6 +404,7 @@ def get_process_url_usecase(
     generated_articles_repo=Depends(get_generated_articles_repo),
     generated_posts_repo=Depends(get_generated_posts_repo),
     verified_news_repo=Depends(get_verified_news_repo),
+    published_urls_repo=Depends(get_published_urls_repo),
 ):
     """ProcessUrlPipeline - same pipeline as automatic, starting from URL extraction."""
     from src.news.application.usecases.process_url_pipeline import ProcessUrlPipeline
@@ -454,6 +458,7 @@ def get_process_url_usecase(
         generated_posts_repo=generated_posts_repo,
         verified_news_repo=verified_news_repo,
         metrics_repo=metrics_repo,
+        published_urls_repo=published_urls_repo,
         social_publisher=create_social_publisher(),
         tts_usecase=tts_usecase,
         wp_site_url=Settings.WP_SITE_URL,

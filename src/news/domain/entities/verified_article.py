@@ -31,6 +31,11 @@ class VerifiedArticle:
     source_type: str = "news_man"
     original_url: str = ""
     title_es: str = ""
+    # --- Campos nuevos para evaluación editorial (opcionales, no rompen persistencia) ---
+    editorial_score: Optional[int] = None
+    editorial_category: Optional[str] = None
+    editorial_decision: Optional[str] = None
+    justification: str = ""
 
     def __post_init__(self):
         if self.labels is None:
@@ -66,6 +71,11 @@ class VerifiedArticle:
             "source_type": self.source_type,
             "original_url": self.original_url,
             "title_es": self.title_es,
+            # --- Campos nuevos para evaluación editorial (opcionales) ---
+            "editorial_score": self.editorial_score,
+            "editorial_category": self.editorial_category,
+            "editorial_decision": self.editorial_decision,
+            "justification": self.justification,
         }
 
     @classmethod
@@ -106,4 +116,9 @@ class VerifiedArticle:
             source_type=data.get("source_type", "news_man"),
             original_url=data.get("original_url", ""),
             title_es=data.get("title_es", ""),
+            # --- Campos nuevos para evaluación editorial (opcionales) ---
+            editorial_score=data.get("editorial_score"),
+            editorial_category=data.get("editorial_category"),
+            editorial_decision=data.get("editorial_decision"),
+            justification=data.get("justification", ""),
         )

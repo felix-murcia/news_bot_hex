@@ -664,8 +664,10 @@ class WordPressPublisher:
             logger.warning(f"[HOSTING] Artículo inválido url={art_url}")
             return {"status": "warning", "message": f"Artículo inválido url={art_url}", "published": 0}
 
-        if matched_post.get("wp_url"):
-            logger.warning(f"[HOSTING] Ya publicado: {title}")
+        # Check idempotency: article wp_url (persisted) OR post wp_url (in-memory)
+        existing_wp_url = article.get("wp_url") or matched_post.get("wp_url")
+        if existing_wp_url:
+            logger.warning(f"[HOSTING] Ya publicado (wp_url={existing_wp_url}): {title}")
             return {"status": "warning", "message": f"Ya publicado: {title}", "published": 0}
 
         labels = article.get("labels", [])
@@ -709,6 +711,207 @@ class WordPressPublisher:
         else:
             logger.error(f"[HOSTING] Error al publicar: {title}")
             return {"status": "error", "message": f"Error al publicar: {title}", "published": 0, "errors": 1}
+
+    # ============================================================================
+    # RECONCILIACIÓN WORDPRESS (FASE 4)
+    # ============================================================================
+
+    def search_posts(self, *, slug: Optional[str] = None, canonical_url: Optional[str] = None, 
+                     title: Optional[str] = None, status: str = "publish") -> List[Dict]:
+        """Busca posts en WordPress por slug, canonical_url o título.
+        
+        Args:
+            slug: Slug del post a buscar
+            canonical_url: URL canónica (original_url del artículo)
+            title: Título del post
+            status: Estado del post (publish, draft, etc.)
+            
+        Returns:
+            Lista de posts encontrados (máx. 5)
+        """
+        try:
+            headers = get_headers()
+            params = {"per_page": 5, "status": status}
+            
+            if slug:
+                params["slug"] = slug
+            elif title:
+                params["search"] = title[:50]  # Limitar longitud búsqueda
+            
+            resp = _wp_session.get(
+                rest_url("posts"), headers=headers, params=params, timeout=30
+            )
+            
+            if resp.status_code == 200:
+                posts = resp.json()
+                results = []
+                for p in posts:
+                    # Verificar canonical_url si se proporcionó
+                    if canonical_url:
+                        meta = p.get("meta", {})
+                        post_canonical = meta.get("_yoast_wpseo_canonical", "")
+                        if canonical_url in post_canonical or post_canonical in canonical_url:
+                            results.append(p)
+                    else:
+                        results.append(p)
+                return results[:5]
+            else:
+                logger.warning(f"[HOSTING] Error buscando posts: HTTP {resp.status_code}")
+                return []
+        except Exception as e:
+            logger.error(f"[HOSTING] Excepción buscando posts: {e}")
+            return []
+
+    def reconcile_post_by_slug(self, slug: str) -> Optional[Dict]:
+        """Reconcilia un post buscando por slug.
+        
+        Returns:
+            Dict con wp_url y found=True si se encuentra UNICO resultado.
+            Dict con found=False y ambiguous=True si hay MULTIPLES resultados (bloqueo fail-safe).
+        """
+        try:
+            posts = self.search_posts(slug=slug)
+        except Exception as e:
+            logger.error(f"[HOSTING] Error buscando post por slug {slug}: {e}")
+            return {"found": False, "error": f"reconcile_error_{slug}", "wp_url": None}
+        if len(posts) > 1:
+            logger.warning(
+                f"[HOSTING] Reconciliación AMBIGUA por slug: {len(posts)} resultados para '{slug}'"
+            )
+            return {
+                "found": False,
+                "ambiguous": True,
+                "reason": "ambiguous_slug",
+                "wp_url": None,
+                "posts": posts,
+            }
+        if posts:
+            post = posts[0]
+            return {
+                "found": True,
+                "wp_url": post.get("link", ""),
+                "post_id": post.get("id"),
+                "status": post.get("status", ""),
+            }
+        return {"found": False, "wp_url": None}
+
+    def reconcile_post_by_canonical_url(self, canonical_url: str) -> Optional[Dict]:
+        """Reconcilia un post buscando por URL canónica (original_url).
+        
+        Returns:
+            Dict con wp_url y found=True si se encuentra UNICO resultado.
+            Dict con found=False y ambiguous=True si hay MULTIPLES resultados (bloqueo fail-safe).
+        """
+        try:
+            posts = self.search_posts(canonical_url=canonical_url)
+        except Exception as e:
+            logger.error(f"[HOSTING] Error buscando post por canonical_url {canonical_url}: {e}")
+            return {"found": False, "error": f"reconcile_error_{canonical_url}", "wp_url": None}
+        if len(posts) > 1:
+            logger.warning(
+                f"[HOSTING] Reconciliación AMBIGUA por canonical_url: {len(posts)} resultados para '{canonical_url}'"
+            )
+            return {
+                "found": False,
+                "ambiguous": True,
+                "reason": "ambiguous_canonical_url",
+                "wp_url": None,
+                "posts": posts,
+            }
+        if posts:
+            post = posts[0]
+            return {
+                "found": True,
+                "wp_url": post.get("link", ""),
+                "post_id": post.get("id"),
+                "status": post.get("status", ""),
+            }
+        return {"found": False, "wp_url": None}
+
+    def reconcile_post_by_title(self, title: str) -> Optional[Dict]:
+        """Reconcilia un post buscando por título (fallback).
+        
+        Returns:
+            Dict con wp_url y found=True si se encuentra UNICO resultado.
+            Dict con found=False y ambiguous=True si hay MULTIPLES resultados (bloqueo fail-safe).
+        """
+        try:
+            posts = self.search_posts(title=title)
+        except Exception as e:
+            logger.error(f"[HOSTING] Error buscando post por título {title[:50]}: {e}")
+            return {"found": False, "error": f"reconcile_error_{title}", "wp_url": None}
+        if len(posts) > 1:
+            logger.warning(
+                f"[HOSTING] Reconciliación AMBIGUA por título: {len(posts)} resultados para '{title[:50]}'"
+            )
+            return {
+                "found": False,
+                "ambiguous": True,
+                "reason": "ambiguous_title",
+                "wp_url": None,
+                "posts": posts,
+            }
+        if posts:
+            post = posts[0]
+            return {
+                "found": True,
+                "wp_url": post.get("link", ""),
+                "post_id": post.get("id"),
+                "status": post.get("status", ""),
+            }
+        return {"found": False, "wp_url": None}
+
+    def reconcile_post(self, article: Dict) -> Optional[Dict]:
+        """Intenta reconciliar un post usando múltiples estrategias.
+        
+        Orden de prioridad:
+        1. Slug (si existe)
+        2. Canonical URL (original_url)
+        3. Título
+        
+        Fail-safe: si una estrategia devuelve ambigüedad (múltiples resultados),
+        se detiene y propaga el bloqueo sin intentar estrategias posteriores.
+        
+        Returns:
+            Dict con found=True y wp_url si hay UNICO match.
+            Dict con found=False, ambiguous=True si hay multiples coincidencias.
+            Dict con found=False si no hay match.
+        """
+        # Estrategia 1: Slug
+        slug = article.get("slug")
+        if slug:
+            result = self.reconcile_post_by_slug(slug)
+            if result and result.get("ambiguous"):
+                logger.error(f"[HOSTING] Reconciliación ambigua por slug; bloqueo fail-safe: {slug}")
+                return result
+            if result and result.get("found"):
+                logger.info(f"[HOSTING] Reconciliación exitosa por slug: {slug}")
+                return result
+        
+        # Estrategia 2: Canonical URL / original_url
+        canonical = article.get("canonical_url") or article.get("original_url") or article.get("url")
+        if canonical:
+            result = self.reconcile_post_by_canonical_url(canonical)
+            if result and result.get("ambiguous"):
+                logger.error(f"[HOSTING] Reconciliación ambigua por canonical_url; bloqueo fail-safe: {canonical}")
+                return result
+            if result and result.get("found"):
+                logger.info(f"[HOSTING] Reconciliación exitosa por canonical_url: {canonical}")
+                return result
+        
+        # Estrategia 3: Título (último recurso, menos fiable)
+        title = article.get("title") or article.get("seo_title")
+        if title:
+            result = self.reconcile_post_by_title(title)
+            if result and result.get("ambiguous"):
+                logger.error(f"[HOSTING] Reconciliación ambigua por título; bloqueo fail-safe: {title[:50]}")
+                return result
+            if result and result.get("found"):
+                logger.warning(f"[HOSTING] Reconciliación por título (menos fiable): {title[:50]}")
+                return result
+        
+        logger.info(f"[HOSTING] Reconciliación fallida: no se encontró post para article")
+        return {"found": False, "wp_url": None}
 
 
 def run() -> Dict:

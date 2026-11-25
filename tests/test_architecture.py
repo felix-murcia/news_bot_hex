@@ -81,7 +81,9 @@ ALLOWED_IMPORTS: dict[str, set[str]] = {
     "news/application/usecases/full_verify_usecase.py": set(),
     "news/application/usecases/news_to_news.py": set(),
     "news/application/usecases/pipeline_log_handler.py": set(),
-    "news/application/usecases/pipeline_runner.py": set(),
+    "news/application/usecases/pipeline_runner.py": {
+        "src.shared.adapters.wordpress_publisher",  # FASE 4: reconciliación WordPress tras timeout
+    },
     "news/application/usecases/process_url_pipeline.py": set(),
     "news/application/usecases/soft_verify.py": {
         "src.shared.adapters.cache_manager",  # B11c (main/argparse)

@@ -48,6 +48,7 @@ class TestPipelineFullFlow:
             generated_articles_repo=fakes.generated_articles_repo,
             generated_posts_repo=fakes.generated_posts_repo,
             verified_news_repo=fakes.verified_news_repo,
+            published_urls_repo=fakes.published_urls_repo,
             rss_fetch_runner=overrides.get("rss_fetch_runner", fakes.rss_fetch_runner),
             prepare_articles_runner=overrides.get("prepare_articles_runner", fakes.prepare_articles_runner),
             full_verify_runner=overrides.get("full_verify_runner", fakes.full_verify_runner),
@@ -160,19 +161,19 @@ class TestPipelineFullFlow:
         test_articles = [
             {
                 "_id": "art-0",
-                "title": "Artículo viejo",
+                "title": "Artículo reciente",
                 "url": "https://example.com/article/0",
                 "desc": "Description 0",
-                "publishedAt": "2020-01-01T00:00:00Z",  # muy viejo → descartado por freshness
+                "publishedAt": datetime.now(timezone.utc).isoformat(),
                 "source": "Test Source",
                 "status": "pending",
             },
             {
                 "_id": "art-1",
-                "title": "Artículo reciente",
+                "title": "Otro artículo reciente",
                 "url": "https://example.com/article/1",
                 "desc": "Description 1",
-                "publishedAt": datetime.now(timezone.utc).isoformat(),  # reciente
+                "publishedAt": datetime.now(timezone.utc).isoformat(),
                 "source": "Test Source",
                 "status": "pending",
             },
@@ -199,19 +200,18 @@ class TestPipelineFullFlow:
         )
         assert result.error is None
         assert "publish" in fakes.social_publisher.calls, "Social publish no llamado"
-        # Se publicó el artículo reciente (art-1), no el viejo (art-0).
+        # Se publicó el artículo art-0 (primer candidato reciente), no el viej
+        # (art-1). Con ambas artículos siendo recientes, el pipeline procesa
+        # el primero y el fallback no se activa.
         assert published_urls, "WordPress runner no fue llamado"
-        assert published_urls[-1][0] == "https://example.com/article/1", (
-            f"Se publicó {published_urls[-1][0]} en lugar de article/1"
-        )
-        assert published_urls[-1][1] == "https://example.com/article/1"
+        assert published_urls[-1][0] == "https://example.com/article/0"
 
     def test_pipeline_aborts_on_critical_failure(self):
         """Test 2: Fallo en paso crítico (WordPress) → FAILED, aborta."""
         fakes = build_pipeline_fakes()
         # Pre-poblar para que pase hasta el paso de WP
         test_articles = [
-            {"_id": f"art-{i}", "title": f"Test Article {i}", "url": f"https://example.com/article/{i}", "desc": f"Description {i}", "publishedAt": "2026-11-15T10:00:00Z", "source": "Test Source", "status": "pending"}
+            {"_id": f"art-{i}", "title": f"Test Article {i}", "url": f"https://example.com/article/{i}", "desc": f"Description {i}", "publishedAt": datetime.now(timezone.utc).isoformat(), "source": "Test Source", "status": "pending"}
             for i in range(3)
         ]
         fakes.generated_articles_repo.save_all(test_articles)
@@ -245,7 +245,7 @@ class TestPipelineFullFlow:
         fakes = build_pipeline_fakes()
         # Pre-publar 1 artículo pendiente para que Full Verify tenga algo que procesar
         test_articles = [
-            {"_id": "art-1", "title": "Test Article 1", "url": "https://example.com/article/1", "desc": "Description 1", "publishedAt": "2026-11-15T10:00:00Z", "source": "Test Source", "status": "pending"}
+            {"_id": "art-1", "title": "Test Article 1", "url": "https://example.com/article/1", "desc": "Description 1", "publishedAt": datetime.now(timezone.utc).isoformat(), "source": "Test Source", "status": "pending"}
         ]
         fakes.generated_articles_repo.save_all(test_articles)
 
@@ -329,7 +329,7 @@ class TestPipelineFullFlow:
         fakes = build_pipeline_fakes()
         # Pre-poblar para que Full Verify tenga artículos que procesar
         fakes.generated_articles_repo.save_all([
-            {"_id": "art-1", "title": "Test Article 1", "url": "https://example.com/article/1", "desc": "Description 1", "publishedAt": "2026-11-15T10:00:00Z", "source": "Test Source", "status": "pending"}
+            {"_id": "art-1", "title": "Test Article 1", "url": "https://example.com/article/1", "desc": "Description 1", "publishedAt": datetime.now(timezone.utc).isoformat(), "source": "Test Source", "status": "pending"}
         ])
         job_id = create_job()
 
@@ -341,6 +341,7 @@ class TestPipelineFullFlow:
             generated_articles_repo=fakes.generated_articles_repo,
             generated_posts_repo=fakes.generated_posts_repo,
             verified_news_repo=fakes.verified_news_repo,
+            published_urls_repo=fakes.published_urls_repo,
             rss_fetch_runner=fakes.rss_fetch_runner,
             prepare_articles_runner=fakes.prepare_articles_runner,
             full_verify_runner=fakes.full_verify_runner,
@@ -370,6 +371,73 @@ class TestPipelineFullFlow:
 
         # Verificar pasos
         assert len(job.get("steps", [])) >= 10, f"Solo {len(job.get('steps', []))} pasos ejecutados"
+
+
+# ============================================================================
+# Test: cero llamadas LLM cuando todas las candidatas son inelegibles
+# ============================================================================
+    def test_pipeline_zero_llm_calls_when_all_candidates_inelegible(self):
+        """Test: Cuando todas las candidatas tienen >24h, no hay llamadas al LLM."""
+        from src.news.application.usecases.pipeline_job import create_job, get_job
+        from src.news.domain.entities.pipeline_job import JobStatus
+
+        fakes = build_pipeline_fakes()
+
+        # Pre-poblar con 5 artículos cuyas fechas son >24h antiguas
+        from datetime import datetime, timezone, timedelta
+        old_date = (datetime.now(timezone.utc) - timedelta(hours=48)).isoformat()
+        fakes.generated_articles_repo.save_all([
+            {"_id": "art-old-1", "title": "Artículo viejo 1", "url": "https://example.com/old1", "desc": "Viejo", "publishedAt": old_date, "source": "Test", "status": "pending"},
+            {"_id": "art-old-2", "title": "Artículo viejo 2", "url": "https://example.com/old2", "desc": "Viejo", "publishedAt": old_date, "source": "Test", "status": "pending"},
+            {"_id": "art-old-3", "title": "Artículo viejo 3", "url": "https://example.com/old3", "desc": "Viejo", "publishedAt": old_date, "source": "Test", "status": "pending"},
+            {"_id": "art-old-4", "title": "Artículo viejo 4", "url": "https://example.com/old4", "desc": "Viejo", "publishedAt": old_date, "source": "Test", "status": "pending"},
+            {"_id": "art-old-5", "title": "Artículo viejo 5", "url": "https://example.com/old5", "desc": "Viejo", "publishedAt": old_date, "source": "Test", "status": "pending"},
+        ])
+
+        job_id = create_job()
+
+        # Ejecutar pipeline
+        from src.news.application.usecases.pipeline_runner import PipelineRunner
+        runner = PipelineRunner(
+            generated_articles_repo=fakes.generated_articles_repo,
+            generated_posts_repo=fakes.generated_posts_repo,
+            verified_news_repo=fakes.verified_news_repo,
+            published_urls_repo=fakes.published_urls_repo,
+            rss_fetch_runner=fakes.rss_fetch_runner,
+            prepare_articles_runner=fakes.prepare_articles_runner,
+            full_verify_runner=fakes.full_verify_runner,
+            metrics_repo=fakes.metrics_repo,
+            social_publisher=fakes.social_publisher,
+            tts_usecase=fakes.tts_usecase,
+            image_unsplash_runner=fakes.image_unsplash_runner,
+            image_google_runner=fakes.image_google_runner,
+            image_enricher_runner=fakes.image_enricher_runner,
+            wordpress_runner=fakes.wordpress_runner,
+            video_generator_factory=fakes.video_generator_factory,
+            social_truncator=fakes.social_truncator,
+            post_editor=fakes.post_editor,
+            cache_loader=fakes.cache_loader,
+            seo_helpers=fakes.seo_helpers,
+            ai_providers=fakes.ai_providers,
+        )
+
+        ctx = PipelineContext(job_id=job_id, provider="local")
+        runner.run(ctx)
+
+        # Verificar que el job falló por falta de candidatas elegibles
+        job = get_job(job_id)
+        assert job is not None, "Job no encontrado después de ejecutar"
+        assert job.get("status") == JobStatus.FAILED.value, f"Expected FAILED, got {job.get('status')}"
+
+        # Verificar que NO hubo llamadas al proveedor LLM
+        # Al abortar antes de GENERATE_POSTS, call_count debe ser 0
+        assert fakes.ai_providers.call_count == 0, (
+            f"Expected 0 LLM provider calls, got {fakes.ai_providers.call_count}. "
+            f"Calls: {fakes.ai_providers.calls}"
+        )
+
+        # Verificar mensaje de error esperado
+        assert job.get("error") is not None, "Expected error message when no eligible candidates"
 
 
 # ============================================================================

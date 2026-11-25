@@ -7,6 +7,7 @@ images → audio → video → WordPress → social). No duplicate prompts or lo
 
 import os
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Callable, Optional
@@ -17,7 +18,12 @@ from src.news.application.usecases.content import run_content
 from src.news.application.usecases.article import run as run_article
 from src.news.domain.entities.processing_metric import PipelineType
 from src.news.domain.entities.verified_article import VerifiedArticle
-from src.news.domain.ports import GeneratedArticlesRepository, GeneratedPostsRepository, VerifiedNewsRepository
+from src.news.domain.ports import (
+    GeneratedArticlesRepository,
+    GeneratedPostsRepository,
+    PublishedUrlsRepository,
+    VerifiedNewsRepository,
+)
 from src.news.domain.ports.metrics_repository_port import MetricsRepositoryPort
 from src.shared.domain.ports.video_generator_port import VideoGeneratorPort
 from src.shared.domain.services.ai_providers import AiProviders
@@ -32,6 +38,7 @@ class ProcessUrlPipeline:
         generated_posts_repo: GeneratedPostsRepository,
         verified_news_repo: VerifiedNewsRepository,
         metrics_repo: Optional[MetricsRepositoryPort] = None,
+        published_urls_repo: Optional[PublishedUrlsRepository] = None,
         *,
         social_publisher,
         tts_usecase,
@@ -53,6 +60,7 @@ class ProcessUrlPipeline:
         self.generated_posts_repo = generated_posts_repo
         self._verified_news_repo = verified_news_repo
         self.metrics_repo = metrics_repo
+        self._published_urls_repo = published_urls_repo
         self._social_publisher = social_publisher
         self._tts_usecase = tts_usecase
         self._wp_site_url = wp_site_url
@@ -69,8 +77,46 @@ class ProcessUrlPipeline:
         self._ai_providers = ai_providers
 
     def execute(self, url: str, job_id: Optional[str] = None) -> dict:
+        """Execute the pipeline with an atomic reservation guard.
+
+        Prevents two workers from processing the same URL concurrently.
+        Releases the reservation on failure; completes it on success.
+        """
         logger.info(f"[PROCESS_URL] Starting pipeline for: {url}")
 
+        worker_id = f"process_url-{job_id[:8]}" if job_id else f"process_url-{uuid.uuid4().hex[:8]}"
+        reservation_acquired = False
+        if self._published_urls_repo is not None:
+            reservation_acquired = self._published_urls_repo.acquire_reservation(
+                url, worker_id, ttl_hours=24
+            )
+            if not reservation_acquired:
+                raise RuntimeError(
+                    f"URL ya está siendo procesada por otro worker: {url}"
+                )
+
+        try:
+            result = self._execute_pipeline(url, job_id)
+            if reservation_acquired and self._published_urls_repo is not None:
+                article = (
+                    result.get("article_data", {}).get("article", {})
+                    if isinstance(result, dict)
+                    else {}
+                )
+                wp_url = article.get("wp_url", "") if article else ""
+                self._published_urls_repo.complete_reservation(
+                    url, worker_id, wp_url
+                )
+                # Marcar URL como publicada de forma permanente si se obtuvo wp_url
+                if wp_url:
+                    self._published_urls_repo.mark_as_published(url, wp_url)
+            return result
+        except Exception:
+            if reservation_acquired and self._published_urls_repo is not None:
+                self._published_urls_repo.release_reservation(url, worker_id)
+            raise
+
+    def _execute_pipeline(self, url: str, job_id: Optional[str] = None) -> dict:
         metrics = None
         if self.metrics_repo and job_id:
             metrics = MetricsCollector(

@@ -6,7 +6,12 @@ Registran las llamadas para que los tests puedan verificar la invocación.
 
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Set
+from datetime import datetime, timezone, timedelta
 from enum import Enum
+from urllib.parse import urlparse, urlunparse, parse_qsl, urlencode
+
+# Importar TRACKING_QUERY_PARAMS del mongo_repositories
+from src.news.infrastructure.adapters.mongo_repositories import TRACKING_QUERY_PARAMS
 
 
 # ============================================================================
@@ -68,6 +73,13 @@ class FakeGeneratedArticlesRepository:
             if a.get("original_url") == url or a.get("url") == url:
                 return a
         return None
+
+    def update_wp_url(self, article_id: str, wp_url: str) -> bool:
+        self.calls.append(f"update_wp_url:{article_id}")
+        if article_id in self._articles:
+            self._articles[article_id]["wp_url"] = wp_url
+            return True
+        return False
 
     # Helper para tests
     def add_article(self, article: Dict[str, Any]) -> None:
@@ -178,7 +190,23 @@ class FakeMongoArticleRepository:
 class FakePublishedUrlsRepository:
     """Fake para PublishedUrlsRepository."""
     _urls: Set[str] = field(default_factory=set)
+    _reservations: Dict[str, Dict] = field(default_factory=dict)  # url_normalized -> reservation
     calls: List[str] = field(default_factory=list)
+
+    def _normalize_url(self, url: str) -> str:
+        """Normaliza URL para deduplicación."""
+        try:
+            parsed = urlparse(url)
+            scheme = parsed.scheme.lower()
+            netloc = parsed.netloc.lower()
+            path = parsed.path.rstrip("/").lower() or "/"
+            query_params = parse_qsl(parsed.query, keep_blank_values=True)
+            filtered_params = [(k, v) for k, v in query_params if k.lower() not in TRACKING_QUERY_PARAMS]
+            query = urlencode(filtered_params)
+            normalized = urlunparse((scheme, netloc, path, parsed.params, query, ""))
+            return normalized
+        except Exception:
+            return url.strip().rstrip("/").lower()
 
     def get_urls(self, ttl_days: int, max_urls: int) -> Set[str]:
         self.calls.append(f"get_urls:ttl={ttl_days},max={max_urls}")
@@ -193,6 +221,111 @@ class FakePublishedUrlsRepository:
         self.calls.append(f"save_url_with_topic:{url}")
         self._urls.add(url)
         return True
+
+    # Métodos de reserva atómica (FASE 3)
+    def acquire_reservation(self, url: str, worker_id: str, ttl_hours: int = 24) -> bool:
+        from datetime import datetime
+        self.calls.append(f"acquire_reservation:{url}:{worker_id}")
+        normalized = self._normalize_url(url)
+        # Bloqueo permanente: reservas completadas o publicadas nunca se toman
+        existing = self._reservations.get(normalized)
+        if existing and existing.get("status") in ("completed", "published"):
+            return False
+        if normalized in self._reservations:
+            # Verificar si expiró
+            if "expires_at" in existing:
+                try:
+                    expires = datetime.fromisoformat(existing["expires_at"])
+                    if expires < datetime.utcnow():
+                        # Expirada - permitir nueva reserva, pero borrar la antigua primero
+                        pass
+                    else:
+                        return False
+                except Exception:
+                    return False
+        # Reservar
+        now = datetime.utcnow()
+        self._reservations[normalized] = {
+            "url": url,
+            "url_normalized": normalized,
+            "worker_id": worker_id,
+            "status": "reserved",
+            "acquired_at": now.isoformat(),
+            "expires_at": (now + timedelta(hours=ttl_hours)).isoformat(),
+            "wp_url": None,
+        }
+        return True
+
+    def release_reservation(self, url: str, worker_id: str) -> bool:
+        self.calls.append(f"release_reservation:{url}:{worker_id}")
+        normalized = self._normalize_url(url)
+        if normalized in self._reservations:
+            if self._reservations[normalized]["worker_id"] == worker_id:
+                del self._reservations[normalized]
+                return True
+        return False
+
+    def get_reservation(self, url: str) -> dict | None:
+        self.calls.append(f"get_reservation:{url}")
+        normalized = self._normalize_url(url)
+        return self._reservations.get(normalized)
+
+    def complete_reservation(self, url: str, worker_id: str, wp_url: str) -> bool:
+        self.calls.append(f"complete_reservation:{url}:{worker_id}")
+        normalized = self._normalize_url(url)
+        if normalized in self._reservations:
+            if self._reservations[normalized]["worker_id"] == worker_id:
+                now = datetime.utcnow()
+                self._reservations[normalized]["status"] = "completed"
+                self._reservations[normalized]["wp_url"] = wp_url
+                self._reservations[normalized]["completed_at"] = now.isoformat()
+                self._reservations[normalized]["expires_at"] = (now + timedelta(days=365)).isoformat()
+                return True
+        return False
+
+    def mark_as_published(self, url: str, wp_url: str) -> bool:
+        self.calls.append(f"mark_as_published:{url}")
+        normalized = self._normalize_url(url)
+        now = datetime.utcnow()
+        self._reservations[normalized] = {
+            "url": url,
+            "url_normalized": normalized,
+            "worker_id": "published",
+            "status": "published",
+            "wp_url": wp_url,
+            "acquired_at": now.isoformat(),
+            "expires_at": (now + timedelta(days=365)).isoformat(),
+            "published_at": now.isoformat(),
+        }
+        self._urls.add(normalized)
+        return True
+
+    def is_published(self, url: str) -> bool:
+        self.calls.append(f"is_published:{url}")
+        # Verificar en reservas
+        reservation = self.get_reservation(url)
+        if reservation and reservation.get("status") == "published" and reservation.get("wp_url"):
+            return True
+        # Verificar en _urls
+        normalized = self._normalize_url(url)
+        return normalized in self._urls
+
+    def force_release_expired_reservations(self) -> int:
+        self.calls.append("force_release_expired_reservations")
+        now = datetime.utcnow()
+        to_delete = []
+        for norm, res in self._reservations.items():
+            if res.get("status") not in ("completed", "published"):
+                if "expires_at" in res:
+                    try:
+                        expires = datetime.fromisoformat(res["expires_at"])
+                        if expires < now:
+                            to_delete.append(norm)
+                    except Exception:
+                        pass
+        for norm in to_delete:
+            del self._reservations[norm]
+        return len(to_delete)
 
 
 @dataclass
@@ -315,6 +448,10 @@ class FakeAgent:
 class FakeAiProviders:
     """Fake para AiProviders VO."""
     calls: List[str] = field(default_factory=list)
+
+    @property
+    def call_count(self) -> int:
+        return len(self.calls)
 
     def adapter_factory(self, provider: str) -> FakeAIModel:
         self.calls.append(f"adapter_factory:{provider}")
@@ -541,7 +678,7 @@ def make_rss_fetch_runner(articles_repo: FakeMongoArticleRepository) -> Callable
                 "title": f"Test Article {i}",
                 "url": f"https://example.com/article/{i}",
                 "desc": f"Description {i}",
-                "publishedAt": "2026-01-01T00:00:00Z",
+                "publishedAt": datetime.now(timezone.utc).isoformat(),
                 "source": "Test Source",
             }
             for i in range(5)
@@ -563,9 +700,15 @@ def make_full_verify_runner(
 
         # Simular verificación: guardar en verified_news
         # Los objetos deben tener to_dict() para el content use case
+        candidates = []
         for a in articles:
             url = a.get("url")
             if url:
+                # Añadir editorial_decision para pasar el filtro fail-closed
+                candidate = dict(a)
+                candidate["editorial_decision"] = "admitir"
+                candidates.append(candidate)
+                
                 # VerifiedNewsRepository espera objetos con to_dict()
                 class FakeVerifiedArticle:
                     def __init__(self, data):
@@ -576,9 +719,9 @@ def make_full_verify_runner(
                     def to_dict(self):
                         return self.__dict__
                 
-                verified_repo.insert_news([FakeVerifiedArticle(a)])
+                verified_repo.insert_news([FakeVerifiedArticle(candidate)])
         
-        return {"status": "ok", "verified": len(articles), "saved": len(articles), "candidates": articles}
+        return {"status": "ok", "verified": len(articles), "saved": len(articles), "candidates": candidates}
     return runner
 
 

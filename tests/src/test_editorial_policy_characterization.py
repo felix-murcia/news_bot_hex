@@ -23,6 +23,7 @@ class TestCurrentSelectionBehavior:
             generated_articles_repo=Mock(),
             generated_posts_repo=Mock(),
             verified_news_repo=Mock(),
+            published_urls_repo=Mock(),
             rss_fetch_runner=Mock(return_value={"candidates": []}),
             prepare_articles_runner=Mock(return_value={"posts": []}),
             full_verify_runner=Mock(return_value={"candidates": []}),
@@ -340,18 +341,23 @@ class TestSoftVerifyAlternativePath:
         assert "_load_verified_all" in source
         # _load_verified_all llama a repo.get_all_for_soft_verify()
 
-    def test_soft_verify_selection_by_conventional_score_only(self):
-        """SoftVerify ordena SOLO por score convencional y fecha."""
+    def test_soft_verify_applies_editorial_filter(self):
+        """SoftVerify AHORA aplica filtro editorial antes de selección."""
         from src.news.application.usecases.soft_verify import SoftVerifyUseCase
 
         import inspect
         source = inspect.getsource(SoftVerifyUseCase._select_news)
-        # Iteración 1: score desc, fecha desc
+        # Aplica filtro editorial fail-closed
+        assert "_filter_editorially_valid" in source
+        # Mantiene ordenamiento por score/fecha
         assert "int(x.get(\"score\", 0))" in source
-        # Iteración 2: fecha desc, score desc
         assert "_parse_iso_date" in source
-        # NO usa editorial_score ni editorial_decision
-        assert "editorial" not in source.lower()
+        # Usa editorial_decision
+        assert "editorial" in source.lower()
+
+        # También verificar que _is_editorially_valid existe
+        source_filter = inspect.getsource(SoftVerifyUseCase._filter_editorially_valid)
+        assert "_is_editorially_valid" in source_filter
 
 
 class TestImplementedPolicyBehavior:
@@ -379,19 +385,21 @@ class TestImplementedPolicyBehavior:
         assert "continue" in source  # salta la candidata
 
     def test_policy_admit_and_fallback_admitted(self):
-        """Candidatas 'admitir' y 'fallback' pasan el filtro editorial."""
+        """Candidatas 'admitir' y 'fallback' pasan el filtro editorial (fail-closed)."""
         from src.news.application.usecases.pipeline_runner import PipelineRunner
         import inspect
         source = inspect.getsource(PipelineRunner.run)
-        assert 'decision not in ("admitir", "fallback", None)' in source
+        # Nueva lógica fail-closed: solo admitir y fallback son válidos
+        assert 'decision not in ("admitir", "fallback")' in source
 
-    def test_policy_none_and_absent_admitted(self):
-        """Candidatas con editorial_decision=None o campo ausente pasan el filtro."""
+    def test_policy_none_and_absent_rejected(self):
+        """Candidatas con editorial_decision=None o campo ausente son RECHAZADAS (fail-closed)."""
         from src.news.application.usecases.pipeline_runner import PipelineRunner
         import inspect
         source = inspect.getsource(PipelineRunner.run)
-        assert 'decision not in ("admitir", "fallback", None)' in source
-        # candidate.get("editorial_decision") devuelve None si campo ausente
+        # None y campo ausente ya no pasan el filtro
+        assert 'decision not in ("admitir", "fallback")' in source
+        assert "editorial_decision ausente o None" in source
 
     def test_policy_all_discarded_no_run_articles(self):
         """Si todas candidatas son 'descartar', no se ejecuta run_articles para ninguna."""
@@ -401,12 +409,13 @@ class TestImplementedPolicyBehavior:
         assert "editorial_filtered" in source
         assert "for candidate in (ctx.candidates or []):" in source
 
-    def test_policy_unknown_decision_fallback_with_warning(self):
-        """Valor desconocido en editorial_decision → fallback convencional + warning log."""
+    def test_policy_unknown_decision_rejected(self):
+        """Valor desconocido en editorial_decision → RECHAZADO (fail-closed)."""
         from src.news.application.usecases.pipeline_runner import PipelineRunner
         import inspect
         source = inspect.getsource(PipelineRunner.run)
-        assert "editorial_decision desconocido" in source
+        # Decisiones desconocidas son rechazadas, no admitidas con warning
+        assert "editorial_decision inválido" in source
         assert "logger.warning" in source
 
     def test_policy_preserves_conventional_order(self):

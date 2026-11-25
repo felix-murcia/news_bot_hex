@@ -94,9 +94,22 @@ class FacebookPublisher:
     def publish_posts(
         self, posts: List[Dict] = None, articles: List[Dict] = None
     ) -> Dict:
-        """Publica posts en Facebook."""
-        if posts is None:
-            posts = self._load_posts_from_mongo()
+        """Publica posts en Facebook.
+
+        Contrato: publica exactamente los artículos pasados por parámetro.
+        Si `posts` es None y `articles` tiene contenido, usa `articles`.
+        Si ambos son None, avisa y devuelve warning (sin cargar desde MongoDB).
+        """
+        # Usar `posts` si viene definido; sino, usar `articles` si viene definido
+        if posts is None and articles is not None:
+            posts = articles
+        elif posts is None:
+            # Ambos son None: error de orquestación, no cargar desde MongoDB
+            logger.warning(
+                "[FACEBOOK] No hay posts ni articles para publicar; "
+                "el caso de uso debe entregar la noticia ganadora explícitamente"
+            )
+            return {"status": "warning", "message": "No hay posts ni articles"}
 
         if not posts:
             logger.warning("[FACEBOOK] No hay posts para publicar")
@@ -205,10 +218,14 @@ class FacebookPublisher:
         }
 
 
-def run() -> Dict:
-    """Función principal."""
+def run(posts: List[Dict] = None, articles: List[Dict] = None) -> Dict:
+    """Función principal.
+
+    Recibe explícitamente los posts/ articles a publicar.
+    No carga nada desde MongoDB por defecto.
+    """
     publisher = FacebookPublisher()
-    return publisher.publish_posts()
+    return publisher.publish_posts(posts=posts, articles=articles)
 
 
 if __name__ == "__main__":

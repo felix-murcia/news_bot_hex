@@ -135,6 +135,7 @@ def _run_pipeline(
     articles_repo=None,
     posts_repo=None,
     verified_repo=None,
+    published_urls_repo=None,
     rss_fetch_runner=None,
     prepare_articles_runner=None,
     full_verify_runner=None,
@@ -194,6 +195,7 @@ def _run_pipeline(
                         "desc": "desc",
                         "source": "Test Source",
                         "publishedAt": datetime.now(timezone.utc).isoformat(),
+                        "editorial_decision": "admitir",
                     }
                 ],
                 "saved": 1,
@@ -230,12 +232,17 @@ def _run_pipeline(
         video_generator_factory = Mock(return_value=vg)
     if prepare_articles_runner is None:
         prepare_articles_runner = Mock(return_value={"status": "success", "processed": 1})
+    
+    # published_urls_repo mock needs get_urls returning a set
+    published_urls_repo = Mock()
+    published_urls_repo.get_urls.return_value = set()
 
     started = pipeline_executor.execute_pipeline_async(
         job_id,
         mock_articles_repo,
         mock_posts_repo,
         mock_verified_repo,
+        published_urls_repo,
         rss_fetch_runner,
         prepare_articles_runner,
         full_verify_runner,
@@ -318,6 +325,10 @@ def _capture_steps(
     mock_metrics_repo.save.return_value = None
 
     steps = []
+    # published_urls_repo mock needs get_urls returning a set
+    published_urls_repo = Mock()
+    published_urls_repo.get_urls.return_value = set()
+    
     with patch.object(
         pipeline_runner, "add_step",
         side_effect=lambda job, name, status: steps.append((name, status)),
@@ -325,6 +336,7 @@ def _capture_steps(
         _run_pipeline(
             job_id,
             articles_repo=mock_articles_repo,
+            published_urls_repo=published_urls_repo,
             rss_fetch_runner=rss_fetch_runner,
             prepare_articles_runner=Mock(return_value={"status": "success", "processed": 1}),
             full_verify_runner=full_verify_runner,
@@ -510,17 +522,26 @@ class TestVideoFailureIsEnrichment:
 
         mock_articles_repo = Mock(spec=GeneratedArticlesRepository)
         mock_articles_repo.load_all.return_value = [{"_id": "test-id", "tts_audio_path": "/tmp/test.mp3", "image_url": None}]
+        mock_articles_repo.get_by_original_url.return_value = {
+            "_id": "test-id", "tts_audio_path": "/tmp/test.mp3", "image_url": None,
+            "original_url": "https://example.com/test", "url": "https://example.com/test",
+        }
         mock_articles_repo.update_tts_audio_path.return_value = True
         mock_articles_repo.update_generated_video_path.return_value = True
 
         mock_metrics_repo = Mock(spec=MetricsRepositoryPort)
         mock_metrics_repo.save.return_value = None
 
+        # published_urls_repo mock needs get_urls returning a set
+        published_urls_repo = Mock()
+        published_urls_repo.get_urls.return_value = set()
+
         with patch.object(pipeline_runner, "update_job_status") as update_status, \
              _video_fails():
             _run_pipeline(
                 "job-video-5",
                 articles_repo=mock_articles_repo,
+                published_urls_repo=published_urls_repo,
                 metrics_repo=mock_metrics_repo,
                 video_generator_factory=_failing_video_factory(),
             )

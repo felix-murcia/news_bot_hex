@@ -238,6 +238,7 @@ class MongoVerifiedNewsRepository(VerifiedNewsRepository):
 
 class MongoPublishedUrlsRepository(PublishedUrlsRepository):
     COLLECTION_NAME = "published_urls"
+    RESERVATION_COLLECTION_NAME = "url_reservations"
 
     def __init__(self, db=None):
         if db is None:
@@ -245,6 +246,9 @@ class MongoPublishedUrlsRepository(PublishedUrlsRepository):
             db = get_database()
         self._db = db
         self._collection = self._db[self.COLLECTION_NAME]
+        self._reservation_collection = self._db[self.RESERVATION_COLLECTION_NAME]
+        # Crear índice único en url_normalized para reservas
+        self._reservation_collection.create_index("url_normalized", unique=True)
 
     def get_urls(self, ttl_days: int, max_urls: int) -> set:
         try:
@@ -340,6 +344,224 @@ class MongoPublishedUrlsRepository(PublishedUrlsRepository):
         except Exception as e:
             logger.error(f"Error saving URL with topic: {e}")
             return False
+
+    # ============================================================================
+    # ATOMIC RESERVATION METHODS (FASE 3)
+    # ============================================================================
+
+    def _normalize_url(self, url: str) -> str:
+        """Normaliza URL para deduplicación (idéntica a pipeline_runner)."""
+        try:
+            parsed = urlparse(url)
+            scheme = parsed.scheme.lower()
+            netloc = parsed.netloc.lower()
+            path = parsed.path.rstrip("/").lower() or "/"
+            query_params = parse_qsl(parsed.query, keep_blank_values=True)
+            filtered_params = [(k, v) for k, v in query_params if k.lower() not in TRACKING_QUERY_PARAMS]
+            query = urlencode(filtered_params)
+            normalized = urlunparse((scheme, netloc, path, parsed.params, query, ""))
+            return normalized
+        except Exception:
+            return url.strip().rstrip("/").lower()
+
+    def acquire_reservation(self, url: str, worker_id: str, ttl_hours: int = 24) -> bool:
+        """Adquiere reserva atómica para una URL.
+        
+        Returns:
+            True si la reserva se adquirió, False si ya existe reserva activa.
+        """
+        try:
+            normalized = self._normalize_url(url)
+            now = datetime.utcnow()
+            expires_at = now + timedelta(hours=ttl_hours)
+            
+            reservation_doc = {
+                "url": url,
+                "url_normalized": normalized,
+                "worker_id": worker_id,
+                "status": "reserved",
+                "acquired_at": now.isoformat(),
+                "expires_at": expires_at.isoformat(),
+                "wp_url": None,
+            }
+            
+            # Intentar insertar con índice único en url_normalized
+            # Si ya existe, DuplicateKeyError se lanza y retornamos False
+            from pymongo.errors import DuplicateKeyError
+            try:
+                self._reservation_collection.insert_one(reservation_doc)
+                logger.info(f"[RESERVATION] Worker {worker_id} reservó {normalized}")
+                return True
+            except DuplicateKeyError:
+                # Verificar si la reserva existente está expirada Y no está completada/publicada
+                existing = self._reservation_collection.find_one({"url_normalized": normalized})
+                if existing:
+                    status = existing.get("status", "reserved")
+                    # Bloqueo permanente: reservas completadas o publicadas nunca se toman
+                    if status in ("completed", "published"):
+                        logger.info(f"[RESERVATION] Worker {worker_id} NO pudo reservar {normalized} (status={status} protegido)")
+                        return False
+                    expires_at_str = existing.get("expires_at")
+                    if expires_at_str:
+                        try:
+                            existing_expires = datetime.fromisoformat(expires_at_str)
+                            if existing_expires < now:
+                                # Reserva expirada y no completada/publicada - actualizar a nuevo worker
+                                self._reservation_collection.update_one(
+                                    {"url_normalized": normalized},
+                                    {"$set": {
+                                        "worker_id": worker_id,
+                                        "status": "reserved",
+                                        "acquired_at": now.isoformat(),
+                                        "expires_at": expires_at.isoformat(),
+                                        "wp_url": None,
+                                    }}
+                                )
+                                logger.info(f"[RESERVATION] Worker {worker_id} tomó reserva expirada de {normalized}")
+                                return True
+                        except Exception:
+                            pass
+                
+                logger.info(f"[RESERVATION] Worker {worker_id} NO pudo reservar {normalized} (ya reservada)")
+                return False
+                
+        except Exception as e:
+            logger.error(f"[RESERVATION] Error adquiriendo reserva para {url}: {e}")
+            return False
+
+    def release_reservation(self, url: str, worker_id: str) -> bool:
+        """Libera una reserva si pertenece al worker especificado."""
+        try:
+            normalized = self._normalize_url(url)
+            result = self._reservation_collection.delete_one({
+                "url_normalized": normalized,
+                "worker_id": worker_id,
+            })
+            if result.deleted_count > 0:
+                logger.info(f"[RESERVATION] Worker {worker_id} liberó reserva de {normalized}")
+                return True
+            else:
+                logger.warning(f"[RESERVATION] Worker {worker_id} intentó liberar reserva inexistente o ajena: {normalized}")
+                return False
+        except Exception as e:
+            logger.error(f"[RESERVATION] Error liberando reserva para {url}: {e}")
+            return False
+
+    def get_reservation(self, url: str) -> dict | None:
+        """Obtiene información de la reserva actual para una URL."""
+        try:
+            normalized = self._normalize_url(url)
+            reservation = self._reservation_collection.find_one(
+                {"url_normalized": normalized},
+                {"_id": 0}
+            )
+            return reservation
+        except Exception as e:
+            logger.error(f"[RESERVATION] Error obteniendo reserva para {url}: {e}")
+            return None
+
+    def update_reservation_status(self, url: str, worker_id: str, status: str) -> bool:
+        """Actualiza el estado de una reserva (reserved -> processing -> completed/failed)."""
+        try:
+            normalized = self._normalize_url(url)
+            result = self._reservation_collection.update_one(
+                {"url_normalized": normalized, "worker_id": worker_id},
+                {"$set": {"status": status, "updated_at": datetime.utcnow().isoformat()}}
+            )
+            if result.modified_count > 0:
+                logger.info(f"[RESERVATION] Worker {worker_id} cambió estado de {normalized} a {status}")
+                return True
+            return False
+        except Exception as e:
+            logger.error(f"[RESERVATION] Error actualizando estado de reserva para {url}: {e}")
+            return False
+
+    def complete_reservation(self, url: str, worker_id: str, wp_url: str) -> bool:
+        """Marca una reserva como completada con la URL de WordPress.
+        
+        Extiende expires_at a 1 año para que la reserva completada no pueda
+        ser tomada por otro worker como si estuviera abandonada (protección permanente).
+        """
+        try:
+            normalized = self._normalize_url(url)
+            result = self._reservation_collection.update_one(
+                {"url_normalized": normalized, "worker_id": worker_id},
+                {"$set": {
+                    "status": "completed",
+                    "wp_url": wp_url,
+                    "completed_at": datetime.utcnow().isoformat(),
+                    "expires_at": (datetime.utcnow() + timedelta(days=365)).isoformat(),  # Protección permanente
+                }}
+            )
+            if result.modified_count > 0:
+                logger.info(f"[RESERVATION] Worker {worker_id} completó reserva de {normalized} con wp_url={wp_url}")
+                return True
+            return False
+        except Exception as e:
+            logger.error(f"[RESERVATION] Error completando reserva para {url}: {e}")
+            return False
+
+    def mark_as_published(self, url: str, wp_url: str) -> bool:
+        """Marca una URL como ya publicada (para evitar reservas futuras)."""
+        try:
+            normalized = self._normalize_url(url)
+            now = datetime.utcnow()
+            # Usar upsert para crear o actualizar
+            self._reservation_collection.update_one(
+                {"url_normalized": normalized},
+                {"$set": {
+                    "url": url,
+                    "url_normalized": normalized,
+                    "worker_id": "published",
+                    "status": "published",
+                    "wp_url": wp_url,
+                    "acquired_at": now.isoformat(),
+                    "expires_at": (now + timedelta(days=365)).isoformat(),  # 1 año
+                    "published_at": now.isoformat(),
+                }},
+                upsert=True
+            )
+            # También guardar en published_urls principal
+            self.save_url_with_topic(url, "published")
+            logger.info(f"[RESERVATION] URL {normalized} marcada como publicada con wp_url={wp_url}")
+            return True
+        except Exception as e:
+            logger.error(f"[RESERVATION] Error marcando como publicada {url}: {e}")
+            return False
+
+    def force_release_expired_reservations(self) -> int:
+        """Libera reservas expiradas (status != completed/published y expires_at < now).
+        
+        Returns:
+            Número de reservas liberadas.
+        """
+        try:
+            now = datetime.utcnow().isoformat()
+            result = self._reservation_collection.delete_many({
+                "status": {"$nin": ["completed", "published"]},
+                "expires_at": {"$lt": now},
+            })
+            if result.deleted_count > 0:
+                logger.info(f"[RESERVATION] Liberadas {result.deleted_count} reservas expiradas")
+            return result.deleted_count
+        except Exception as e:
+            logger.error(f"[RESERVATION] Error liberando reservas expiradas: {e}")
+            return 0
+
+    def is_published(self, url: str) -> bool:
+        """Verifica si una URL ya está publicada (tiene wp_url en reservas o en published_urls)."""
+        # Verificar en reservas
+        reservation = self.get_reservation(url)
+        if reservation and reservation.get("status") == "published" and reservation.get("wp_url"):
+            return True
+        
+        # Verificar en published_urls principal
+        urls = self.get_urls(ttl_days=365, max_urls=10000)
+        normalized = self._normalize_url(url)
+        if normalized in urls:
+            return True
+            
+        return False
 
 
 class MongoKeywordsRepository(KeywordsRepository):
@@ -479,14 +701,73 @@ class MongoGeneratedPostsRepository(GeneratedPostsRepository):
             raise RepositoryError(f"Error loading generated posts: {e}") from e
 
     def save_all(self, posts: List[dict]) -> bool:
+        """Backward compatibility: delegates to upsert_posts."""
+        return self.upsert_posts(posts)
+
+    def upsert_posts(self, posts: List[dict]) -> bool:
+        """Upsert posts preservando wp_url existente.
+        
+        Usa url como clave primaria de deduplicación.
+        """
         try:
-            self._collection.delete_many({})
-            if posts:
-                self._collection.insert_many(posts)
-            logger.info(f"Saved {len(posts)} generated posts")
+            if not posts:
+                logger.info("No posts to upsert")
+                return True
+            
+            from urllib.parse import urlparse, urlunparse, parse_qsl, urlencode
+            
+            TRACKING_QUERY_PARAMS = frozenset({
+                "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
+                "traffic_source", "fbclid", "gclid", "msclkid", "ref", "source",
+                "share", "cid", "variant", "segment", "mc_cid", "mc_eid",
+            })
+            
+            def normalize_url(url: str) -> str:
+                try:
+                    parsed = urlparse(url)
+                    scheme = parsed.scheme.lower()
+                    netloc = parsed.netloc.lower()
+                    path = parsed.path.rstrip("/").lower() or "/"
+                    query_params = parse_qsl(parsed.query, keep_blank_values=True)
+                    filtered_params = [(k, v) for k, v in query_params if k.lower() not in TRACKING_QUERY_PARAMS]
+                    query = urlencode(filtered_params)
+                    normalized = urlunparse((scheme, netloc, path, parsed.params, query, ""))
+                    return normalized
+                except Exception:
+                    return url.strip().rstrip("/").lower()
+            
+            from pymongo import UpdateOne
+            operations = []
+            
+            for post in posts:
+                raw_key = post.get("url") or ""
+                if not raw_key:
+                    logger.warning(f"Post without url, skipping: {post.get('title', 'unknown')}")
+                    continue
+                
+                key = normalize_url(raw_key)
+                
+                doc = post.copy()
+                doc["url_normalized"] = key
+                
+                operations.append(UpdateOne(
+                    {"url_normalized": key},
+                    {
+                        "$set": doc,
+                        "$setOnInsert": {
+                            "wp_url": doc.get("wp_url"),
+                        }
+                    },
+                    upsert=True
+                ))
+            
+            if operations:
+                result = self._collection.bulk_write(operations, ordered=False)
+                logger.info(f"Upserted {result.upserted_count + result.modified_count} generated posts (inserted={result.upserted_count}, modified={result.modified_count})")
+            
             return True
         except Exception as e:
-            logger.error(f"Error saving generated posts: {e}")
+            logger.error(f"Error upserting generated posts: {e}")
             return False
 
     def delete_all(self) -> bool:
@@ -529,16 +810,97 @@ class MongoGeneratedArticlesRepository(GeneratedArticlesRepository):
             raise RepositoryError(f"Error loading generated articles: {e}") from e
 
     def save_all(self, articles: List[dict]) -> bool:
+        """Backward compatibility: delegates to upsert_articles."""
+        return self.upsert_articles(articles)
+
+    def upsert_articles(self, articles: List[dict]) -> bool:
+        """Upsert artículos preservando status y wp_url existentes.
+        
+        Usa original_url como clave primaria de deduplicación. Si no existe original_url,
+        usa url. Normaliza la URL antes de usarla como clave.
+        """
         try:
-            self._collection.delete_many({})
-            if articles:
-                for a in articles:
-                    a.setdefault("status", "pending")
-                self._collection.insert_many(articles)
-            logger.info(f"Saved {len(articles)} generated articles")
+            if not articles:
+                logger.info("No articles to upsert")
+                return True
+            
+            from urllib.parse import urlparse, urlunparse, parse_qsl, urlencode
+            from config.logging_config import get_logger
+            
+            TRACKING_QUERY_PARAMS = frozenset({
+                "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
+                "traffic_source", "fbclid", "gclid", "msclkid", "ref", "source",
+                "share", "cid", "variant", "segment", "mc_cid", "mc_eid",
+            })
+            
+            def normalize_url(url: str) -> str:
+                try:
+                    parsed = urlparse(url)
+                    scheme = parsed.scheme.lower()
+                    netloc = parsed.netloc.lower()
+                    path = parsed.path.rstrip("/").lower() or "/"
+                    query_params = parse_qsl(parsed.query, keep_blank_values=True)
+                    filtered_params = [(k, v) for k, v in query_params if k.lower() not in TRACKING_QUERY_PARAMS]
+                    query = urlencode(filtered_params)
+                    normalized = urlunparse((scheme, netloc, path, parsed.params, query, ""))
+                    return normalized
+                except Exception:
+                    return url.strip().rstrip("/").lower()
+            
+            # Preparar operaciones de bulk upsert
+            from pymongo import UpdateOne
+            operations = []
+            
+            for article in articles:
+                # Determinar la clave de identidad: original_url > url
+                raw_key = article.get("original_url") or article.get("url") or ""
+                if not raw_key:
+                    logger.warning(f"Article without url/original_url, skipping: {article.get('title', 'unknown')}")
+                    continue
+                
+                key = normalize_url(raw_key)
+                
+                # Preservar campos que no deben sobrescribirse si ya existen
+                # status y wp_url deben mantenerse si ya tienen valor
+                doc = article.copy()
+                doc["url_normalized"] = key
+                
+                # Usar upsert con $setOnInsert para campos que solo se establecen en creación
+                # y $set para campos que se actualizan
+                operations.append(UpdateOne(
+                    {"url_normalized": key},
+                    {
+                        "$set": doc,
+                        "$setOnInsert": {
+                            "status": doc.get("status", "pending"),
+                            "wp_url": doc.get("wp_url"),
+                        }
+                    },
+                    upsert=True
+                ))
+            
+            if operations:
+                result = self._collection.bulk_write(operations, ordered=False)
+                logger.info(f"Upserted {result.upserted_count + result.modified_count} generated articles (inserted={result.upserted_count}, modified={result.modified_count})")
+            
             return True
         except Exception as e:
-            logger.error(f"Error saving generated articles: {e}")
+            logger.error(f"Error upserting generated articles: {e}")
+            return False
+
+    def update_wp_url(self, article_id: str, wp_url: str) -> bool:
+        """Actualiza la URL de WordPress de un artículo."""
+        try:
+            from bson import ObjectId
+            result = self._collection.update_one(
+                {"_id": ObjectId(article_id)},
+                {"$set": {"wp_url": wp_url}}
+            )
+            if result.modified_count > 0:
+                logger.info(f"Updated wp_url for article {article_id}: {wp_url}")
+            return result.modified_count > 0
+        except Exception as e:
+            logger.error(f"Error updating wp_url for article {article_id}: {e}")
             return False
 
     def get_pending_articles(self, limit: int = 1000) -> List[dict]:

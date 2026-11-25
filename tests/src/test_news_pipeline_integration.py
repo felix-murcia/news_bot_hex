@@ -100,8 +100,9 @@ class TestFullVerifyNewsUseCase:
         assert use_case._scoring_config_repo is not None
 
 
+@pytest.mark.integration
 class TestSoftVerifyUseCase:
-    """Test SoftVerifyUseCase functionality."""
+    """Test SoftVerifyUseCase functionality (requiere MongoDB)."""
 
     def test_soft_verify_use_case_init(self):
         """Test SoftVerifyUseCase initialization."""
