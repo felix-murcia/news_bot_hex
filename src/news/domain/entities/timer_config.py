@@ -17,7 +17,7 @@ class TimerFrequency(str, Enum):
     DAILY = "daily"
     WEEKLY = "weekly"
     MONTHLY = "monthly"
-    BUSINESS_HOURS = "business_hours"  # Hourly, Mon-Fri, within [schedule_time, end_time]
+    BUSINESS_HOURS = "business_hours"  # Every interval_hours, Mon-Fri, within [schedule_time, end_time]
 
 
 @dataclass(frozen=True)
@@ -33,6 +33,7 @@ class TimerConfig:
             this is the start of the daily window.
         frequency: How often to execute (hourly/daily/weekly/monthly/business_hours)
         end_time: Required only for business_hours; end of the daily window (HH:MM)
+        interval_hours: Hours between runs for hourly/business_hours (1-23, default 1)
         created_at: When this configuration was created
         updated_at: When this configuration was last modified
     """
@@ -40,12 +41,15 @@ class TimerConfig:
     schedule_time: str  # HH:MM format
     frequency: TimerFrequency
     end_time: Optional[str] = None  # HH:MM format, business_hours only
+    interval_hours: int = 1  # hourly/business_hours only
     created_at: datetime = field(default_factory=datetime.now)
     updated_at: datetime = field(default_factory=datetime.now)
 
     def __post_init__(self) -> None:
         """Validate configuration on instantiation."""
         self._validate_time_format(self.schedule_time, "schedule_time")
+        if not isinstance(self.interval_hours, int) or not (1 <= self.interval_hours <= 23):
+            raise ValueError(f"interval_hours must be an integer 1-23, got {self.interval_hours!r}")
 
         if self.frequency == TimerFrequency.BUSINESS_HOURS:
             if not self.end_time:
@@ -84,6 +88,7 @@ class TimerConfig:
             schedule_time=data['schedule_time'],
             frequency=TimerFrequency(data['frequency']),
             end_time=data.get('end_time'),
+            interval_hours=int(data.get('interval_hours') or 1),
             created_at=data.get('created_at', datetime.now()),
             updated_at=data.get('updated_at', datetime.now()),
         )
@@ -95,6 +100,7 @@ class TimerConfig:
             'schedule_time': self.schedule_time,
             'frequency': self.frequency.value,
             'end_time': self.end_time,
+            'interval_hours': self.interval_hours,
             'created_at': self.created_at,
             'updated_at': self.updated_at,
         }

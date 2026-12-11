@@ -31,6 +31,7 @@ class TimerConfig(BaseModel):
     schedule_time: str
     frequency: str = "daily"
     end_time: Optional[str] = None  # Required when frequency == "business_hours"
+    interval_hours: int = 1  # Hours between runs (hourly/business_hours)
 
 
 @router.get("/timer/config", response_model=PipelineResponse)
@@ -49,6 +50,7 @@ async def get_timer_config(timer_repo: TimerConfigRepositoryPort = Depends(get_t
                 "schedule_time": config.schedule_time,
                 "frequency": config.frequency.value,
                 "end_time": config.end_time,
+                "interval_hours": config.interval_hours,
             }
         )
     except HTTPException:
@@ -74,6 +76,7 @@ async def update_timer_config(
             schedule_time=config.schedule_time,
             frequency=TimerFrequency(config.frequency),
             end_time=config.end_time,
+            interval_hours=config.interval_hours,
             created_at=datetime.now(),
             updated_at=datetime.now(),
         )
@@ -143,6 +146,7 @@ async def update_timer_config(
                 "schedule_time": updated.schedule_time,
                 "frequency": updated.frequency.value,
                 "end_time": updated.end_time,
+                "interval_hours": updated.interval_hours,
             }
         )
     except Exception as e:

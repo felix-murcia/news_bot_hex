@@ -36,7 +36,7 @@ class SystemdTimerAdapter:
             end_hour = config.end_time.split(":")[0] if config.end_time else None
 
             on_calendar = self._generate_oncalendar(
-                config.frequency.value, hour, minute, end_hour
+                config.frequency.value, hour, minute, end_hour, config.interval_hours
             )
 
             # Generate timer file content
@@ -61,7 +61,12 @@ class SystemdTimerAdapter:
             return False
 
     def _generate_oncalendar(
-        self, frequency: str, hour: str, minute: str, end_hour: str | None = None
+        self,
+        frequency: str,
+        hour: str,
+        minute: str,
+        end_hour: str | None = None,
+        interval_hours: int = 1,
     ) -> str:
         """Generate OnCalendar directive based on frequency and time.
 
@@ -70,6 +75,7 @@ class SystemdTimerAdapter:
             hour: Hour in HH format (00-23). For business_hours, the start hour.
             minute: Minute in MM format (00-59)
             end_hour: End hour in HH format (00-23), required for business_hours
+            interval_hours: Hours between runs for hourly/business_hours
 
         Returns:
             OnCalendar directive for systemd
@@ -82,10 +88,13 @@ class SystemdTimerAdapter:
             return f"*-*-01 {hour}:{minute}:00"
         elif frequency == "hourly":
             # Every hour at the specified minute (hour is ignored for hourly frequency)
+            if interval_hours > 1:
+                return f"*-*-* 00/{interval_hours}:{minute}:00"
             return f"*-*-* *:{minute}:00"
         elif frequency == "business_hours":
-            # Hourly at the specified minute, Mon-Fri, within [hour, end_hour]
-            return f"Mon..Fri *-*-* {hour}..{end_hour}:{minute}:00"
+            # Every interval_hours at the specified minute, Mon-Fri, within [hour, end_hour]
+            step = f"/{interval_hours}" if interval_hours > 1 else ""
+            return f"Mon..Fri *-*-* {hour}..{end_hour}{step}:{minute}:00"
         else:
             # Default to daily
             return f"*-*-* {hour}:{minute}:00"

@@ -139,6 +139,7 @@ class MongoTimerConfigRepository(TimerConfigRepositoryPort):
             "schedule_time": config.schedule_time,
             "frequency": config.frequency.value,
             "end_time": config.end_time,
+            "interval_hours": config.interval_hours,
             "created_at": config.created_at,
             "updated_at": config.updated_at,
             "is_active": is_active,
@@ -158,6 +159,7 @@ class MongoTimerConfigRepository(TimerConfigRepositoryPort):
             "schedule_time": doc["schedule_time"],
             "frequency": doc["frequency"],
             "end_time": doc.get("end_time"),
+            "interval_hours": doc.get("interval_hours", 1),
             "created_at": doc.get("created_at", datetime.now()),
             "updated_at": doc.get("updated_at", datetime.now()),
         })
