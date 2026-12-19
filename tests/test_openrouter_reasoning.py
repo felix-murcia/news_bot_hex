@@ -15,4 +15,4 @@ def test_generate_limits_reasoning_effort():
     ) as post:
         assert OpenRouterAdapter().generate("hola", max_tokens=100) == "texto"
 
-    assert post.call_args.kwargs["json"]["reasoning"] == {"effort": "low"}
+    assert post.call_args.kwargs["json"]["reasoning"] == {"effort": "none"}

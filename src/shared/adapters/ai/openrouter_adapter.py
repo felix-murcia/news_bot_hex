@@ -96,7 +96,7 @@ class OpenRouterAdapter(AIModelPort):
             "max_tokens": actual_max_tokens,
             # Sin límite, los modelos con razonamiento agotan max_tokens
             # pensando y devuelven content=None.
-            "reasoning": {"effort": "low"},
+            "reasoning": {"effort": "none"},
         }
 
         try:
