@@ -419,10 +419,10 @@ def get_process_url_usecase(
         create_social_publisher,
         create_tts_adapter,
         create_video_generator,
+        create_wordpress_publisher,
         run_image_enricher,
         run_image_google,
         run_image_unsplash,
-        run_wordpress,
     )
 
     from src.shared.adapters.cache_manager import load_content_from_cache
@@ -466,7 +466,9 @@ def get_process_url_usecase(
         image_unsplash_runner=run_image_unsplash,
         image_google_runner=run_image_google,
         image_enricher_runner=run_image_enricher,
-        wordpress_runner=run_wordpress,
+        wordpress_runner=lambda article, post: create_wordpress_publisher().publish_article(
+            article, post
+        ),
         video_generator_factory=create_video_generator,
         social_truncator=truncate_social_post,
         post_editor=post_edit_content,

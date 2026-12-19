@@ -44,10 +44,10 @@ class ProcessUrlPipeline:
         tts_usecase,
         wp_site_url: str = "",
         wp_default_image_url: str = "",
-        image_unsplash_runner: Callable[[], None],
-        image_google_runner: Callable[[], None],
-        image_enricher_runner: Callable[[], None],
-        wordpress_runner: Callable[[], None],
+        image_unsplash_runner: Callable[..., None],
+        image_google_runner: Callable[..., None],
+        image_enricher_runner: Callable[..., None],
+        wordpress_runner: Callable[[dict, dict], Optional[dict]],
         video_generator_factory: Callable[[], VideoGeneratorPort],
         social_truncator: Callable[..., str],
         post_editor: Callable[..., str],
@@ -245,8 +245,8 @@ class ProcessUrlPipeline:
                 )
 
         def fetch_images():
-            self._image_unsplash_runner()
-            self._image_google_runner()
+            self._image_unsplash_runner(url=url)
+            self._image_google_runner(url=url)
 
         with ThreadPoolExecutor(max_workers=2) as executor:
             fut_articles = executor.submit(run_step, "Generate Articles", generate_articles, True)
@@ -258,7 +258,7 @@ class ProcessUrlPipeline:
 
         # ── Step 6: Enrich Images ───────────────────────────────────────────
         def enrich_images():
-            self._image_enricher_runner()
+            self._image_enricher_runner(url=url)
 
         run_step("Enrich Images", enrich_images, critical=True)
 
@@ -268,7 +268,11 @@ class ProcessUrlPipeline:
         articles_list = [
             a for a in self.generated_articles_repo.load_all()
             if a.get("original_url") == url
-        ]
+        ][-1:]
+
+        def url_post() -> dict:
+            posts = self.generated_posts_repo.load_all()
+            return next((p for p in posts if p.get("url") == url), {})
 
         # ── Step 7: Generate Audio ──────────────────────────────────────────
         def generate_audio():
@@ -314,17 +318,46 @@ class ProcessUrlPipeline:
 
         # ── Step 9: Publish WordPress ───────────────────────────────────────
         def publish_wordpress():
-            self._wordpress_runner()
+            post = url_post()
+            if not articles_list or not post:
+                raise RuntimeError(f"No hay artículo/post para publicar de {url}")
+            article = articles_list[0]
+            result = self._wordpress_runner(article, post) or {}
+            wp_url = result.get("url")
+            if not wp_url:
+                raise RuntimeError(
+                    f"WordPress no publicó {url}: {result.get('message', 'sin URL')}"
+                )
+            article["wp_url"] = wp_url
+            if article.get("_id"):
+                self.generated_articles_repo.update_wp_url(str(article["_id"]), wp_url)
+            # Ya está publicada: si falla social, un reintento no la duplica.
+            if self._published_urls_repo is not None:
+                self._published_urls_repo.mark_as_published(url, wp_url)
 
         run_step("Publish WordPress", publish_wordpress, critical=True)
 
         # ── Step 10: Publish Social ─────────────────────────────────────────
         def publish_social():
-            try:
-                self._social_publisher.publish_all()
-            except Exception as e:
-                logger.error(f"[PROCESS_URL] Social publisher error: {e}")
-                raise RuntimeError(f"Social publisher crítico falló: {e}")
+            post = url_post()
+            wp_url = articles_list[0]["wp_url"]
+            tweet = post.get("tweet", "")
+            if url in tweet:
+                tweet = tweet.replace(url, wp_url)
+            elif "http" not in tweet:
+                suffix = f" Más info: {wp_url}"
+                if len(tweet) + len(suffix) <= 280:
+                    tweet += suffix
+            post["tweet"] = tweet
+            post["wp_url"] = wp_url
+
+            failed = [
+                f"{r.get('platform')}: {r.get('error')}"
+                for r in self._social_publisher.publish(post)
+                if r.get("status") in ("error", "blocked")
+            ]
+            if failed:
+                raise RuntimeError(f"Social publisher crítico falló: {'; '.join(failed)}")
 
         run_step("Publish Social", publish_social, critical=True)
 
@@ -339,8 +372,7 @@ class ProcessUrlPipeline:
         # generated_video_path by the steps above) instead of re-reading.
         article = dict(articles_list[0]) if articles_list else {}
         article.pop("_id", None)
-        posts = self.generated_posts_repo.load_all()
-        post = posts[0] if posts else {}
+        post = url_post()
 
         logger.info("[PROCESS_URL] ✅ Pipeline completed")
         return {

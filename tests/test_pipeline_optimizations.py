@@ -259,12 +259,12 @@ class TestVideoPathPropagation:
             generated_articles_repo=mock_articles_repo,
             generated_posts_repo=mock_posts_repo,
             verified_news_repo=mock_verified_repo,
-            social_publisher=Mock(),
+            social_publisher=Mock(**{"publish.return_value": []}),
             tts_usecase=tts_usecase,
             image_unsplash_runner=Mock(),
             image_google_runner=Mock(),
             image_enricher_runner=Mock(),
-            wordpress_runner=Mock(),
+            wordpress_runner=Mock(return_value={"status": "success", "url": "https://wp.example.com/1"}),
             video_generator_factory=Mock(return_value=video_gen),
             social_truncator=lambda t, limit=None: t,
             post_editor=lambda c, editor=None: c,
@@ -285,7 +285,7 @@ class TestVideoPathPropagation:
         assert any(p.get("video_path") == "/tmp/video.mp4" for p in saved_posts)
         # generated_articles también recibe generated_video_path
         mock_articles_repo.update_generated_video_path.assert_called_once_with("1", "/tmp/video.mp4")
-        assert result["post"] == "tweet de prueba"
+        assert result["post"] == "tweet de prueba Más info: https://wp.example.com/1"
 
     def test_no_video_when_generator_unavailable(self, tmp_path):
         """Si el generador no está disponible, no se escribe video_path en posts."""
@@ -326,12 +326,12 @@ class TestVideoPathPropagation:
             generated_articles_repo=mock_articles_repo,
             generated_posts_repo=mock_posts_repo,
             verified_news_repo=mock_verified_repo,
-            social_publisher=Mock(),
+            social_publisher=Mock(**{"publish.return_value": []}),
             tts_usecase=tts_usecase,
             image_unsplash_runner=Mock(),
             image_google_runner=Mock(),
             image_enricher_runner=Mock(),
-            wordpress_runner=Mock(),
+            wordpress_runner=Mock(return_value={"status": "success", "url": "https://wp.example.com/1"}),
             video_generator_factory=Mock(return_value=video_gen),
             social_truncator=lambda t, limit=None: t,
             post_editor=lambda c, editor=None: c,

@@ -20,7 +20,8 @@ def test_process_url_pipeline_does_not_call_social_run_functions_directly():
     assert "run_facebook" not in source
     assert "run_bluesky" not in source
     assert "run_mastodon" not in source
-    assert "publish_all" in source
+    assert "publish_all" not in source
+    assert "_social_publisher.publish(post)" in source
 
 
 def test_social_facade_has_publish_all():
