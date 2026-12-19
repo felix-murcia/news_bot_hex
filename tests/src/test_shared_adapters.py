@@ -655,7 +655,7 @@ class TestCoquiTTSAdapter:
 
     @staticmethod
     def _adapter(mock_converter, audio_dir, **kwargs):
-        """Build a CoquiTTSAdapter with deterministic output dir/post-processing/atempo."""
+        """Build a CoquiTTSAdapter with deterministic output dir/post-processing."""
         from src.shared.adapters.coqui_tts_adapter import CoquiTTSAdapter
 
         with patch(
@@ -666,9 +666,6 @@ class TestCoquiTTSAdapter:
         # Keep artefacts inside the test's tmp dir. The adapter default
         # (/tmp/audios) is a shared global owned by root in this environment.
         adapter.audio_dir = audio_dir
-        # Neutralise atempo: .env ships COQUI_ATEMPO=1.1, which would trigger a
-        # real HTTP call to ffmpeg-api. The atempo path has its own test below.
-        adapter.atempo = 1.0
         return adapter
 
     @patch("src.shared.adapters.coqui_tts_adapter._coqui_session.get")
@@ -720,43 +717,37 @@ class TestCoquiTTSAdapter:
         assert result.endswith(".wav")
         assert str(tmp_path) in result
 
-    @patch("src.shared.adapters.coqui_tts_adapter._coqui_session.post")
     @patch("src.shared.adapters.coqui_tts_adapter._coqui_session.get")
-    def test_text_to_speech_applies_atempo_when_configured(
-        self, mock_get, mock_post, tmp_path
-    ):
-        from src.shared.adapters.coqui_tts_adapter import CoquiTTSAdapter
-
+    def test_sends_all_synthesis_params_from_settings(self, mock_get, tmp_path):
         mock_get.return_value = self._wav_response()
-        atempo_response = Mock()
-        atempo_response.status_code = 200
-        atempo_response.content = b"atempo wav"
-        mock_post.return_value = atempo_response
+        converter = Mock()
+        converter.convert_to_mp3.return_value = None
+        values = {
+            "COQUI_VOICE": "/models/voz.wav",
+            "COQUI_LANGUAGE": "es",
+            "COQUI_SPEED": 1.2,
+            "COQUI_TEMPERATURE": 0.5,
+            "COQUI_TOP_K": 40,
+            "COQUI_TOP_P": 0.8,
+            "COQUI_REPETITION_PENALTY": 3.0,
+            "COQUI_LENGTH_PENALTY": 0.9,
+        }
 
-        mock_converter = Mock()
-        mock_converter.base_url = "http://ffmpeg.test"
-        expected_mp3 = tmp_path / "noticia_test.mp3"
+        with patch.multiple("config.settings.Settings", create=True, **values):
+            self._adapter(converter, tmp_path).text_to_speech("texto")
 
-        def _convert(**kwargs):
-            expected_mp3.write_bytes(b"fake mp3")
-            return str(expected_mp3)
-
-        mock_converter.convert_to_mp3.side_effect = _convert
-
-        with patch(
-            "src.shared.adapters.coqui_tts_adapter.get_audio_converter",
-            return_value=mock_converter,
-        ), patch("config.settings.Settings.COQUI_API_URL", "http://localhost:5002"):
-            adapter = CoquiTTSAdapter(enable_post_processing=False)
-        adapter.audio_dir = tmp_path
-        adapter.atempo = 1.25
-
-        result = adapter.text_to_speech("texto")
-
-        mock_post.assert_called_once()
-        assert mock_post.call_args[0][0] == "http://ffmpeg.test/audio/apply-atempo"
-        assert mock_post.call_args[1]["json"]["tempo_factor"] == 1.25
-        assert result == str(expected_mp3)
+        params = dict(mock_get.call_args[1]["params"])
+        assert params.pop("text")
+        assert params == {
+            "speaker_wav": "/models/voz.wav",
+            "language": "es",
+            "speed": 1.2,
+            "temperature": 0.5,
+            "top_k": 40,
+            "top_p": 0.8,
+            "repetition_penalty": 3.0,
+            "length_penalty": 0.9,
+        }
 
     @patch("src.shared.adapters.coqui_tts_adapter._coqui_session.get")
     def test_text_to_speech_raises_on_http_error(self, mock_get, tmp_path):

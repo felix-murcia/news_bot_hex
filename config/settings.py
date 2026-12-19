@@ -319,15 +319,18 @@ class Settings:
 
     # === Coqui TTS Configuration ===
     COQUI_API_URL = os.getenv("COQUI_API_URL", "http://localhost:5002")
-    COQUI_VOICE = os.getenv("COQUI_VOICE", "es-ml-onyx")
+    COQUI_VOICE = os.getenv("COQUI_VOICE", "")
     COQUI_MODEL = os.getenv("COQUI_MODEL", "coqui-ai/tts")
     COQUI_LANGUAGE = os.getenv("COQUI_LANGUAGE", "es")
     COQUI_SPEED = float(os.getenv("COQUI_SPEED", "1.0"))
-    COQUI_ATEMPO = float(os.getenv("COQUI_ATEMPO", "1.0"))
     COQUI_TIMEOUT = int(os.getenv("COQUI_TIMEOUT", "900000"))
 
     # Coqui stability parameters for artifact reduction
     COQUI_TEMPERATURE = float(os.getenv("COQUI_TEMPERATURE", "0.65"))
+    COQUI_TOP_K = int(os.getenv("COQUI_TOP_K", "50"))
+    COQUI_TOP_P = float(os.getenv("COQUI_TOP_P", "0.85"))
+    COQUI_REPETITION_PENALTY = float(os.getenv("COQUI_REPETITION_PENALTY", "2.0"))
+    COQUI_LENGTH_PENALTY = float(os.getenv("COQUI_LENGTH_PENALTY", "1.0"))
     COQUI_POST_PROCESSING = os.getenv("COQUI_POST_PROCESSING", "true").lower() == "true"
 
     # === Jetson TTS Configuration (/v1/audio/speech con voice + language) ===

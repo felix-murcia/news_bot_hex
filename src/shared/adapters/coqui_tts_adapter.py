@@ -14,9 +14,9 @@ from config.logging_config import get_logger
 
 logger = get_logger("news_bot.adapters.coqui_tts")
 
-# F13: Session compartida por servicio (Coqui + ffmpeg-api atempo) para
+# F13: Session compartida por servicio (Coqui) para
 # reutilizar conexiones HTTP. Transporte puro: no cambia parámetros de TTS,
-# fragmentación ni secuencia ffmpeg (restricción dura).
+# ni fragmentación (restricción dura).
 _coqui_session = requests.Session()
 
 
@@ -47,7 +47,6 @@ class CoquiTTSAdapter(TTSPort):
         self.model = model or Settings.COQUI_MODEL
         self.language = language or Settings.COQUI_LANGUAGE
         self.speed = speed if speed is not None else float(Settings.COQUI_SPEED)
-        self.atempo = float(Settings.COQUI_ATEMPO)
         # TTS_TIMEOUT está en milisegundos (convención del proyecto); requests lo espera en segundos
         raw_ms = timeout or int(Settings.TTS_TIMEOUT)
         self.timeout = raw_ms / 1000
@@ -62,6 +61,11 @@ class CoquiTTSAdapter(TTSPort):
             else getattr(Settings, "COQUI_POST_PROCESSING", True)
         )
 
+        self.top_k = Settings.COQUI_TOP_K
+        self.top_p = Settings.COQUI_TOP_P
+        self.repetition_penalty = Settings.COQUI_REPETITION_PENALTY
+        self.length_penalty = Settings.COQUI_LENGTH_PENALTY
+
         # Asegurar directorio de audios
         self.audio_dir = Path("/tmp/audios")
         self.audio_dir.mkdir(parents=True, exist_ok=True)
@@ -73,48 +77,6 @@ class CoquiTTSAdapter(TTSPort):
             f"[COQUI TTS] Adaptador inicializado → API: {self.api_url}, voice: {self.voice}, "
             f"temperature: {self.temperature}, post_processing: {self.enable_post_processing}"
         )
-
-    def _apply_atempo_filter(self, wav_path: str) -> Optional[str]:
-        """
-        Apply atempo filter to adjust audio speed using ffmpeg-api.
-
-        Args:
-            wav_path: Path to input WAV file
-
-        Returns:
-            Path to tempo-adjusted WAV file, or None if failed
-        """
-        try:
-            payload = {
-                "path": wav_path,
-                "tempo_factor": self.atempo,
-            }
-
-            atempo_endpoint = f"{self.converter.base_url}/audio/apply-atempo"
-            resp = _coqui_session.post(atempo_endpoint, json=payload, timeout=300)
-
-            if resp.status_code != 200:
-                logger.error(
-                    f"[COQUI TTS] Error aplicando atempo (HTTP {resp.status_code}): {resp.text[:200]}"
-                )
-                return None
-
-            # Response is binary audio data, save to temp file
-            atempo_wav_path = str(Path(wav_path).with_suffix(".atempo.wav"))
-            with open(atempo_wav_path, "wb") as f:
-                f.write(resp.content)
-
-            return atempo_wav_path
-
-        except requests.exceptions.Timeout:
-            logger.error("[COQUI TTS] Timeout aplicando atempo")
-            return None
-        except requests.exceptions.ConnectionError as e:
-            logger.error(f"[COQUI TTS] No se pudo conectar al servicio atempo: {e}")
-            return None
-        except Exception as e:
-            logger.error(f"[COQUI TTS] Error aplicando atempo: {e}")
-            return None
 
     def is_available(self) -> bool:
         """Verifica si el servicio Coqui TTS está disponible.
@@ -179,10 +141,18 @@ class CoquiTTSAdapter(TTSPort):
             mp3_path = str(self.audio_dir / mp3_filename)
 
         # Construir parámetros de la petición
-        params = {"text": text}
-        if self.language:
-            params["language"] = self.language
-        params["temperature"] = self.temperature
+        params = {
+            "text": text,
+            "language": self.language,
+            "speed": self.speed,
+            "temperature": self.temperature,
+            "top_k": self.top_k,
+            "top_p": self.top_p,
+            "repetition_penalty": self.repetition_penalty,
+            "length_penalty": self.length_penalty,
+        }
+        if self.voice:
+            params["speaker_wav"] = self.voice
 
         request_url = f"{self.api_url}/api/tts"
         logger.info(
@@ -208,18 +178,6 @@ class CoquiTTSAdapter(TTSPort):
                 for chunk in resp.iter_content(chunk_size=8192):
                     if chunk:
                         f.write(chunk)
-
-            # Aplicar filtro atempo si es necesario
-            if self.atempo != 1.0:
-                logger.info(f"[COQUI TTS] Aplicando filtro atempo: {self.atempo}x")
-                atempo_wav_path = self._apply_atempo_filter(wav_path)
-                if atempo_wav_path:
-                    # Eliminar el WAV original
-                    Path(wav_path).unlink(missing_ok=True)
-                    wav_path = atempo_wav_path
-                    logger.info(f"[COQUI TTS] ✅ Filtro atempo aplicado: {self.atempo}x")
-                else:
-                    logger.warning("[COQUI TTS] Continuando sin aplicar atempo")
 
             wav_size = Path(wav_path).stat().st_size
             logger.info(

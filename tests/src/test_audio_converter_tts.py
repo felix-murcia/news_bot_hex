@@ -186,8 +186,6 @@ class TestCoquiTTSAdapter:
             # Keep artefacts in the test's tmp dir; the adapter default
             # (/tmp/audios) is a shared global owned by root in this environment.
             adapter.audio_dir = tmp_path
-            # .env ships COQUI_ATEMPO=1.1, which would trigger a real HTTP call.
-            adapter.atempo = 1.0
             # Parchar el método de la instancia
             with patch.object(
                 adapter.converter, "convert_to_mp3", return_value=str(mp3_path)

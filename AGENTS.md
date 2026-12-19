@@ -154,7 +154,7 @@ news_bot_hex/
 [RSS FETCH] → [FULL VERIFY] → [GENERATE POSTS/TWEETS] → [GENERATE ARTICLES]
     → [FETCH IMAGES] (Unsplash + Google + Wikimedia + og:image)
     → [ENRICH IMAGES]
-    → [GENERATE AUDIO TTS] → ffmpeg-api HTTP (/audio/post-process, /audio/apply-atempo, /audio/concatenate)
+    → [GENERATE AUDIO TTS] → ffmpeg-api HTTP (/audio/post-process, /audio/concatenate)
     → [GENERATE VIDEO FROM AUDIO]
     → [PUBLISH WORDPRESS]
     → [PUBLISH SOCIAL] (pipelines automáticos usan facade publishers/social.py: Bluesky + Mastodon + Facebook;
@@ -275,7 +275,6 @@ news_bot_hex/
 | Endpoint | Propósito | Cliente |
 |----------|-----------|---------|
 | `POST /audio/post-process` | Post-procesado TTS (normalización, breathing, plosives, compresión) | `audio_post_processor.py` |
-| `POST /audio/apply-atempo` | Ajuste de tempo sin cambio de pitch | `coqui_tts_adapter.py` |
 | `POST /audio/concatenate` | Concatenación lossless de audios | `tts_from_article.py` |
 
 > ✅ **B17 CERRADO (2026-11-10, commit `faff1d6`):** `FFMPEG_API_URL` se fija en `docker-compose.yml` → servicio `app` → `environment: FFMPEG_API_URL=http://ffmpeg-api:8080`. En Docker Compose, `environment:` tiene precedencia sobre `env_file:`, por lo que **gana siempre** sobre cualquier valor en `.env` o `.config/ai-keys.env`. El servicio `ffmpeg-api` (externo, red `ffmpeg-cuda_ffmpeg-network`) escucha en 8080 interno. Los 176 `Connection refused` a `:5001` eran por la doble definición en `.env` + `.config/ai-keys.env`; la solución versionada elimina la ambigüedad.
