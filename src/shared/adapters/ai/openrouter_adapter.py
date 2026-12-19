@@ -94,6 +94,9 @@ class OpenRouterAdapter(AIModelPort):
             "messages": messages,
             "temperature": temperature,
             "max_tokens": actual_max_tokens,
+            # Sin límite, los modelos con razonamiento agotan max_tokens
+            # pensando y devuelven content=None.
+            "reasoning": {"effort": "low"},
         }
 
         try:
